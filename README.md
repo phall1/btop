@@ -18,6 +18,14 @@ This is an independent rewrite. It does not contain the C++ sources of aristocra
 
 Windows is not a target.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/phall1/btop/main/install.sh | sh
+```
+
+Linux x86_64 installs the latest release binary into `~/.local/bin`. macOS and Linux arm64 build that same tag with Blood. `PREFIX=/usr/local/bin` chooses another directory.
+
 ## Build
 
 Blood 0.0.22 or newer:
