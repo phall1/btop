@@ -136,6 +136,24 @@ test "darwin cp_times and loadavg and iflist" {
     load[16] = 1
     let parsed = darwin_load(load.view_of())
     assert parsed.0 == 1000 * 100
+    let msg: Vec<u8> = []
+    for _ in 0..128 { msg.push(0) }
+    msg[0] = 128
+    msg[3] = 0x12
+    msg[4] = 0x10
+    msg[96] = 100
+    msg[104] = 50
+    msg[112] = 8
+    msg[113] = 18
+    msg[117] = 3
+    msg[120] = 'e'
+    msg[121] = 'n'
+    msg[122] = '0'
+    let ifaces = darwin_iflist(msg.view_of())
+    assert ifaces.len() == 1
+    assert ifaces[0].name == "en0"
+    assert ifaces[0].rx == 100
+    assert ifaces[0].tx == 50
 }
 
 test "theme hex and args" {
@@ -162,6 +180,9 @@ test "linux collect reads this machine" {
         assert snap.cpu.cores.len() > 0
         assert snap.procs.len() > 0
         assert snap.hostname.len() > 0
+        assert snap.disks.len() > 0
+        assert snap.nets.len() > 0
+        assert snap.disks[0].total > 0
     }
 }
 
