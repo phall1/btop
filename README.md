@@ -21,10 +21,10 @@ Windows is not a target.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/phall1/btop/main/install.sh | sh
+curl -fsSL https://github.com/phall1/btop/releases/latest/download/install.sh | sh
 ```
 
-Linux x86_64 installs the latest release binary into `~/.local/bin`. macOS and Linux arm64 build that same tag with Blood. `PREFIX=/usr/local/bin` chooses another directory.
+No variables. It installs into the first directory on `PATH` it can write, otherwise `~/.local/bin`. Linux x86_64 uses the release binary. A Mac with no binary yet builds that tag with Blood after `blood pkg fetch`.
 
 ## Build
 
