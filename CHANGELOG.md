@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0 - 2026-12-24
+
+Release binaries for Linux x86_64, Linux arm64, and macOS arm64. The installer selects one from `uname`.
+
 ## 1.0.0 - 2026-12-24
 
 First release of the Blood rewrite.

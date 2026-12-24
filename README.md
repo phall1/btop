@@ -24,7 +24,7 @@ Windows is not a target.
 curl -fsSL https://github.com/phall1/btop/releases/latest/download/install.sh | sh
 ```
 
-No variables. It installs into the first directory on `PATH` it can write, otherwise `~/.local/bin`. Linux x86_64 uses the release binary. A Mac with no binary yet builds that tag with Blood after `blood pkg fetch`.
+No variables. It installs into the first directory on `PATH` it can write, otherwise `~/.local/bin`. The script picks the release binary for Linux x86_64, Linux arm64, and macOS arm64.
 
 ## Build
 
