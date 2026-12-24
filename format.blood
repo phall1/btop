@@ -1,0 +1,150 @@
+/// Human text for sizes, rates, temperatures and uptime. Integer math only.
+namespace btop
+
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn load_text(milli: u64) -> str {
+    let whole = milli / 1000
+    let frac = (milli % 1000) / 10
+    "$whole.${pad2(frac)}"
+}
+
+pub fn percent_text(pm: u64) -> str {
+    let capped = if pm > 1000 { 1000 } else { pm }
+    let whole = capped / 10
+    let frac = capped % 10
+    "$whole.$frac%"
+}
+
+pub fn uptime_text(sec: u64) -> str {
+    let days = sec / 86400
+    let rest = sec % 86400
+    let h = rest / 3600
+    let m = (rest % 3600) / 60
+    let s = rest % 60
+    if days > 0 {
+        "${days}d ${pad2(h)}:${pad2(m)}:${pad2(s)}"
+    } else {
+        "${pad2(h)}:${pad2(m)}:${pad2(s)}"
+    }
+}
+
+/// `milli_c` is millidegrees Celsius. Unknown stays blank.
+pub fn temp_text(milli_c: i64, scale: TempScale) -> str {
+    let scaled = match scale {
+        .Celsius => milli_c
+        .Fahrenheit => milli_c * 9 / 5 + 32_000
+        .Kelvin => milli_c + 273_150
+        .Rankine => (milli_c + 273_150) * 9 / 5
+    }
+    let sign = if scaled < 0 { "-" } else { "" }
+    let abs = if scaled < 0 { 0 - scaled } else { scaled }
+    let whole = abs / 1000
+    let frac = (abs % 1000) / 100
+    let unit = match scale {
+        .Celsius => "C"
+        .Fahrenheit => "F"
+        .Kelvin => "K"
+        .Rankine => "R"
+    }
+    "$sign$whole.$frac°$unit"
+}
+
+pub fn mhz_text(mhz: u64) -> str {
+    if mhz == 0 { return "" }
+    if mhz >= 1000 {
+        let whole = mhz / 1000
+        let frac = (mhz % 1000) / 100
+        "$whole.${frac} GHz"
+    } else {
+        "$mhz MHz"
+    }
+}
+
+priv fn unit_name(index: u64, base10: bool) -> str {
+    if base10 {
+        match index {
+            0 => "B"
+            1 => "KB"
+            2 => "MB"
+            3 => "GB"
+            _ => "TB"
+        }
+    } else {
+        match index {
+            0 => "B"
+            1 => "KiB"
+            2 => "MiB"
+            3 => "GiB"
+            _ => "TiB"
+        }
+    }
+}
+
+/// One decimal place, base 1024 unless `base10`.
+pub fn bytes_text(n: u64, base10: bool) -> str {
+    let base: u64 = if base10 { 1000 } else { 1024 }
+    let unit = 1u64
+    let idx = 0u64
+    while idx < 4 && unit > 0 && n / unit >= base {
+        unit = std.u64.saturating_mul(unit, base)
+        idx += 1
+    }
+    if idx == 0 || unit == 0 { return "$n B" }
+    let whole = n / unit
+    let frac = (n % unit) * 10 / unit
+    "$whole.$frac ${unit_name(idx, base10)}"
+}
+
+pub fn rate_text(bytes_per_sec: u64, base10: bool) -> str {
+    "${bytes_text(bytes_per_sec, base10)}/s"
+}
+
+pub fn clock_text(fmt: str, local_sec: i64, host: str, user: str, uptime: u64) -> str {
+    let day = if local_sec >= 0 { local_sec % 86400 } else { (86400 + (local_sec % 86400)) % 86400 }
+    let day_u = day.to_u64()
+    let h = day_u / 3600
+    let m = (day_u % 3600) / 60
+    let s = day_u % 60
+    let hms = "${pad2(h)}:${pad2(m)}:${pad2(s)}"
+    if fmt.len() == 0 { return "" }
+    let out = ""
+    let parts = fmt.split(" ")
+    let first = true
+    for part in parts {
+        let piece = if part == "%X" || part == "%T" {
+            hms.clone()
+        } else if part == "%H" {
+            pad2(h)
+        } else if part == "%M" {
+            pad2(m)
+        } else if part == "%S" {
+            pad2(s)
+        } else if part == "/host" {
+            host.clone()
+        } else if part == "/user" {
+            user.clone()
+        } else if part == "/uptime" {
+            uptime_text(uptime)
+        } else {
+            part.clone()
+        }
+        if first {
+            out = piece
+            first = false
+        } else {
+            out = "$out $piece"
+        }
+    }
+    out
+}
+
+pub fn fit(s: str, n: u64) -> str {
+    if n == 0 { return "" }
+    if s.len() <= n { return s.clone() }
+    if n == 1 { return "…" }
+    let end = s.floor_char_boundary(n - 1)
+    "${s[0..end].clone()}…"
+}

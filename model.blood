@@ -1,0 +1,244 @@
+/// One observation of the machine, plus the counters a later observation turns into rates.
+/// Collectors fill a `Snapshot`. The UI never reads `/proc` or `sysctl` itself.
+namespace btop
+
+pub const VERSION: str = "1.0.0"
+
+/// CPU time counters. Linux jiffies and Darwin `kern.cp_time` both land here.
+/// `busy` excludes idle and iowait, matching the meter btop draws.
+@derive(Copy, Eq, Show)
+pub struct CpuTimes {
+    pub user: u64
+    pub nice: u64
+    pub system: u64
+    pub idle: u64
+    pub iowait: u64
+    pub irq: u64
+    pub softirq: u64
+    pub steal: u64
+}
+
+pub fn CpuTimes.zero() -> CpuTimes {
+    CpuTimes { user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0 }
+}
+
+pub fn CpuTimes.total(t: CpuTimes) -> u64 {
+    let a = std.u64.saturating_add(t.user, t.nice)
+    let b = std.u64.saturating_add(t.system, t.idle)
+    let c = std.u64.saturating_add(t.iowait, t.irq)
+    let d = std.u64.saturating_add(t.softirq, t.steal)
+    std.u64.saturating_add(std.u64.saturating_add(a, b), std.u64.saturating_add(c, d))
+}
+
+pub fn CpuTimes.busy(t: CpuTimes) -> u64 {
+    let a = std.u64.saturating_add(t.user, t.nice)
+    let b = std.u64.saturating_add(t.system, t.irq)
+    std.u64.saturating_add(std.u64.saturating_add(a, b), std.u64.saturating_add(t.softirq, t.steal))
+}
+
+@derive(Eq, Show)
+pub struct CpuSample {
+    pub total: CpuTimes
+    pub cores: Vec<CpuTimes>
+    pub mhz: u64
+    pub temp_milli_c: Option<i64>
+    pub load1_milli: u64
+    pub load5_milli: u64
+    pub load15_milli: u64
+    pub uptime_sec: u64
+    pub model: str
+}
+
+pub fn CpuSample.empty() -> CpuSample {
+    CpuSample {
+        total: CpuTimes.zero(),
+        cores: [],
+        mhz: 0,
+        temp_milli_c: .None,
+        load1_milli: 0,
+        load5_milli: 0,
+        load15_milli: 0,
+        uptime_sec: 0,
+        model: "",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemSample {
+    pub total: u64
+    pub available: u64
+    pub free: u64
+    pub cached: u64
+    pub buffers: u64
+    pub swap_total: u64
+    pub swap_free: u64
+}
+
+pub fn MemSample.zero() -> MemSample {
+    MemSample { total: 0, available: 0, free: 0, cached: 0, buffers: 0, swap_total: 0, swap_free: 0 }
+}
+
+pub fn MemSample.used(m: MemSample) -> u64 {
+    if m.available >= m.total { 0 } else { m.total - m.available }
+}
+
+@derive(Eq, Show)
+pub struct DiskSample {
+    pub name: str
+    pub mount: str
+    pub fstype: str
+    pub total: u64
+    pub used: u64
+    pub free: u64
+    pub read_bytes: u64
+    pub write_bytes: u64
+    pub io_ms: u64
+    pub physical: bool
+}
+
+@derive(Eq, Show)
+pub struct NetSample {
+    pub name: str
+    pub rx: u64
+    pub tx: u64
+}
+
+/// `cpu_ns` is accumulated CPU time in nanoseconds, on both platforms.
+@derive(Eq, Show)
+pub struct ProcSample {
+    pub pid: u64
+    pub ppid: u64
+    pub uid: u64
+    pub user: str
+    pub name: str
+    pub cmd: str
+    pub state: str
+    pub threads: u64
+    pub cpu_ns: u64
+    pub rss: u64
+    pub kernel: bool
+}
+
+pub fn ProcSample.duplicate(p: ProcSample) -> ProcSample {
+    ProcSample {
+        pid: p.pid,
+        ppid: p.ppid,
+        uid: p.uid,
+        user: p.user.clone(),
+        name: p.name.clone(),
+        cmd: p.cmd.clone(),
+        state: p.state.clone(),
+        threads: p.threads,
+        cpu_ns: p.cpu_ns,
+        rss: p.rss,
+        kernel: p.kernel,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BatterySample {
+    pub name: str
+    pub percent: u64
+    pub status: str
+    pub watts_milli: Option<i64>
+}
+
+@derive(Eq, Show)
+pub struct GpuSample {
+    pub name: str
+    pub busy_permille: u64
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub cpu: CpuSample
+    pub mem: MemSample
+    pub disks: Vec<DiskSample>
+    pub nets: Vec<NetSample>
+    pub procs: Vec<ProcSample>
+    pub battery: Option<BatterySample>
+    pub gpus: Vec<GpuSample>
+    pub hostname: str
+    pub username: str
+}
+
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        cpu: CpuSample.empty(),
+        mem: MemSample.zero(),
+        disks: [],
+        nets: [],
+        procs: [],
+        battery: .None,
+        gpus: [],
+        hostname: "",
+        username: "",
+    }
+}
+
+pub struct DiskCounter {
+    pub key: str
+    pub read_bytes: u64
+    pub write_bytes: u64
+    pub io_ms: u64
+}
+
+pub struct NetCounter {
+    pub name: str
+    pub rx: u64
+    pub tx: u64
+}
+
+/// Previous counters, keyed so a reordered process list still yields a rate.
+pub struct Counters {
+    pub cpu: CpuTimes
+    pub cores: Vec<CpuTimes>
+    pub disks: Vec<DiskCounter>
+    pub nets: Vec<NetCounter>
+    pub procs: Map<u64, u64>
+    pub ncpu: u64
+}
+
+pub fn Counters.empty() -> Counters {
+    Counters { cpu: CpuTimes.zero(), cores: [], disks: [], nets: [], procs: Map.new(), ncpu: 1 }
+}
+
+pub struct Rates {
+    pub cpu_permille: u64
+    pub core_permille: Vec<u64>
+    pub disk_read: Map<str, u64>
+    pub disk_write: Map<str, u64>
+    pub disk_busy: Map<str, u64>
+    pub net_rx: Map<str, u64>
+    pub net_tx: Map<str, u64>
+    pub proc_cpu: Map<u64, u64>
+    pub elapsed_ns: u64
+    pub ncpu: u64
+}
+
+pub fn Rates.empty() -> Rates {
+    Rates {
+        cpu_permille: 0,
+        core_permille: [],
+        disk_read: Map.new(),
+        disk_write: Map.new(),
+        disk_busy: Map.new(),
+        net_rx: Map.new(),
+        net_tx: Map.new(),
+        proc_cpu: Map.new(),
+        elapsed_ns: 0,
+        ncpu: 1,
+    }
+}
+
+/// `part / whole` as thousandths, capped at 1000. Zero whole is zero, not a trap.
+pub fn permille(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    let scaled = std.u64.saturating_mul(part, 1000) / whole
+    if scaled > 1000 { 1000 } else { scaled }
+}
+
+/// A counter that moved backwards (reboot, 32-bit wrap) contributes the new value, not a spike.
+pub fn counter_delta(prev: u64, next: u64) -> u64 {
+    if next >= prev { next - prev } else { next }
+}

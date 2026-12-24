@@ -1,0 +1,78 @@
+/// Turn two counter readings into per-second rates and CPU permille.
+namespace btop
+
+pub fn counters_of(snap: Snapshot) -> Counters {
+    let disks: Vec<DiskCounter> = []
+    for d in snap.disks {
+        disks.push(DiskCounter { key: d.mount.clone(), read_bytes: d.read_bytes, write_bytes: d.write_bytes, io_ms: d.io_ms })
+    }
+    let nets: Vec<NetCounter> = []
+    for n in snap.nets {
+        nets.push(NetCounter { name: n.name.clone(), rx: n.rx, tx: n.tx })
+    }
+    let procs: Map<u64, u64> = Map.new()
+    for p in snap.procs {
+        procs.insert(p.pid, p.cpu_ns)
+    }
+    let ncpu = if snap.cpu.cores.len() == 0 { 1 } else { snap.cpu.cores.len() }
+    Counters { cpu: snap.cpu.total, cores: snap.cpu.cores.slice(0, snap.cpu.cores.len()), disks, nets, procs, ncpu }
+}
+
+priv fn disk_prev(prev: Counters, key: str) -> Option<DiskCounter> {
+    for d in prev.disks {
+        if d.key == key {
+            return .Some(DiskCounter { key: d.key.clone(), read_bytes: d.read_bytes, write_bytes: d.write_bytes, io_ms: d.io_ms })
+        }
+    }
+    .None
+}
+
+priv fn net_prev(prev: Counters, name: str) -> Option<NetCounter> {
+    for n in prev.nets {
+        if n.name == name { return .Some(NetCounter { name: n.name.clone(), rx: n.rx, tx: n.tx }) }
+    }
+    .None
+}
+
+pub fn rates_between(prev: Counters, snap: Snapshot, elapsed_ns: u64) -> Rates {
+    let ncpu = if snap.cpu.cores.len() == 0 { 1 } else { snap.cpu.cores.len() }
+    let cpu_permille = permille(counter_delta(prev.cpu.busy(), snap.cpu.total.busy()), counter_delta(prev.cpu.total(), snap.cpu.total.total()))
+    let core_permille: Vec<u64> = []
+    for i in 0..snap.cpu.cores.len() {
+        let next = snap.cpu.cores[i]
+        let before = if i < prev.cores.len() { prev.cores[i] } else { CpuTimes.zero() }
+        core_permille.push(permille(counter_delta(before.busy(), next.busy()), counter_delta(before.total(), next.total())))
+    }
+    let sec = if elapsed_ns == 0 { 1 } else { elapsed_ns }
+    let disk_read: Map<str, u64> = Map.new()
+    let disk_write: Map<str, u64> = Map.new()
+    let disk_busy: Map<str, u64> = Map.new()
+    for d in snap.disks {
+        if disk_prev(prev, d.mount) is .Some(old) {
+            let read = counter_delta(old.read_bytes, d.read_bytes) * 1_000_000_000 / sec
+            let write = counter_delta(old.write_bytes, d.write_bytes) * 1_000_000_000 / sec
+            let io = counter_delta(old.io_ms, d.io_ms)
+            let window_ms = if elapsed_ns / 1_000_000 == 0 { 1 } else { elapsed_ns / 1_000_000 }
+            disk_read.insert(d.mount.clone(), read)
+            disk_write.insert(d.mount.clone(), write)
+            disk_busy.insert(d.mount.clone(), permille(io, window_ms))
+        }
+    }
+    let net_rx: Map<str, u64> = Map.new()
+    let net_tx: Map<str, u64> = Map.new()
+    for n in snap.nets {
+        if net_prev(prev, n.name) is .Some(old) {
+            net_rx.insert(n.name.clone(), counter_delta(old.rx, n.rx) * 1_000_000_000 / sec)
+            net_tx.insert(n.name.clone(), counter_delta(old.tx, n.tx) * 1_000_000_000 / sec)
+        }
+    }
+    let proc_cpu: Map<u64, u64> = Map.new()
+    for p in snap.procs {
+        if prev.procs.lookup(p.pid) is .Some(old) {
+            let delta = counter_delta(old, p.cpu_ns)
+            let share = if elapsed_ns == 0 { 0 } else { std.u64.saturating_mul(delta, 1000) / elapsed_ns / ncpu }
+            proc_cpu.insert(p.pid, if share > 1000 { 1000 } else { share })
+        }
+    }
+    Rates { cpu_permille, core_permille, disk_read, disk_write, disk_busy, net_rx, net_tx, proc_cpu, elapsed_ns, ncpu }
+}

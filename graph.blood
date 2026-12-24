@@ -1,0 +1,174 @@
+/// History graphs. Values are permille (0..=1000), oldest first.
+/// Braille is 2 samples by 4 vertical dots per cell. Block and tty are one sample per cell.
+namespace btop
+
+@derive(Copy, Eq, Show)
+pub enum Glyph {
+    Default
+    Braille
+    Block
+    Tty
+}
+
+pub fn Glyph.resolve(g: Glyph, fallback: Glyph) -> Glyph {
+    if g is .Default {
+        if fallback is .Default { .Braille } else { fallback }
+    } else {
+        g
+    }
+}
+
+pub fn Glyph.parse(s: str) -> Glyph {
+    if s == "braille" { .Braille }
+    else if s == "block" { .Block }
+    else if s == "tty" { .Tty }
+    else if s == "default" { .Default }
+    else { .Default }
+}
+
+pub fn Glyph.name(g: Glyph) -> str {
+    match g {
+        .Default => "default"
+        .Braille => "braille"
+        .Block => "block"
+        .Tty => "tty"
+    }
+}
+
+pub fn push_sample(mut hist: Vec<u64>, value: u64, cap: u64) {
+    hist.push(if value > 1000 { 1000 } else { value })
+    if cap > 0 && hist.len() > cap {
+        let kept = hist.slice(hist.len() - cap, hist.len())
+        hist.clear()
+        for v in kept { hist.push(v) }
+    }
+}
+
+pub fn render(values: [u64], width: u64, height: u64, glyph: Glyph) -> Vec<str> {
+    if width == 0 || height == 0 { return [] }
+    match glyph {
+        .Tty => render_tty(values, width, height)
+        .Block => render_block(values, width, height)
+        .Braille | .Default => render_braille(values, width, height)
+    }
+}
+
+priv fn sample_at(values: [u64], index: u64, cols: u64) -> u64 {
+    if cols == 0 || values.len == 0 { return 0 }
+    if values.len >= cols {
+        values[values.len - cols + index]
+    } else if index < cols - values.len {
+        0
+    } else {
+        values[index - (cols - values.len)]
+    }
+}
+
+priv fn dots_filled(value: u64, dots: u64) -> u64 {
+    if dots == 0 { return 0 }
+    let v = if value > 1000 { 1000 } else { value }
+    std.u64.saturating_mul(v, dots) / 1000
+}
+
+priv fn push_scalar(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn braille_bit(col: u64, row: u64) -> u32 {
+    if col == 0 {
+        if row == 0 { 0x01 } else if row == 1 { 0x02 } else if row == 2 { 0x04 } else { 0x40 }
+    } else if row == 0 {
+        0x08
+    } else if row == 1 {
+        0x10
+    } else if row == 2 {
+        0x20
+    } else {
+        0x80
+    }
+}
+
+priv fn render_braille(values: [u64], width: u64, height: u64) -> Vec<str> {
+    let cols = width * 2
+    let dots = height * 4
+    let rows: Vec<str> = []
+    for cy in 0..height {
+        let line = std.bytes.Bytes.with_capacity(width * 3)
+        for cx in 0..width {
+            let bits = 0u32
+            for dy in 0..4 {
+                let from_top = cy * 4 + dy
+                let from_bottom = if dots > from_top { dots - 1 - from_top } else { 0 }
+                for dx in 0..2 {
+                    let sample = sample_at(values, cx * 2 + dx, cols)
+                    if dots_filled(sample, dots) > from_bottom {
+                        bits = bits | braille_bit(dx, dy)
+                    }
+                }
+            }
+            push_scalar(mut line, 0x2800 + bits)
+        }
+        rows.push(line.to_str() catch { std.Malformed { .. } => "" })
+    }
+    rows
+}
+
+priv fn block_cp(eighths: u64) -> u32 {
+    if eighths == 0 { 0x20 }
+    else if eighths >= 8 { 0x2588 }
+    else { 0x2580 + eighths.to_u32() }
+}
+
+priv fn render_block(values: [u64], width: u64, height: u64) -> Vec<str> {
+    let dots = height * 8
+    let rows: Vec<str> = []
+    for cy in 0..height {
+        let line = std.bytes.Bytes.with_capacity(width * 3)
+        for cx in 0..width {
+            let sample = sample_at(values, cx, width)
+            let filled = dots_filled(sample, dots)
+            let cell_bottom = (height - 1 - cy) * 8
+            let eighths = if filled <= cell_bottom {
+                0
+            } else if filled >= cell_bottom + 8 {
+                8
+            } else {
+                filled - cell_bottom
+            }
+            push_scalar(mut line, block_cp(eighths))
+        }
+        rows.push(line.to_str() catch { std.Malformed { .. } => "" })
+    }
+    rows
+}
+
+priv fn render_tty(values: [u64], width: u64, height: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for cy in 0..height {
+        let line = std.bytes.Bytes.with_capacity(width)
+        let band_top = (height - cy) * 1000 / height
+        let band_bot = (height - 1 - cy) * 1000 / height
+        for cx in 0..width {
+            let sample = sample_at(values, cx, width)
+            let ch: u8 = if sample >= band_top {
+                '#'
+            } else if sample > band_bot {
+                '+'
+            } else {
+                ' '
+            }
+            line.push_byte(ch)
+        }
+        rows.push(line.to_str() catch { std.Malformed { .. } => "" })
+    }
+    rows
+}

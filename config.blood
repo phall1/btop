@@ -1,0 +1,350 @@
+/// btop.conf, the subset this program reads and writes. Unknown lines are kept and written back.
+namespace btop
+
+@derive(Copy, Eq, Show)
+pub enum TempScale {
+    Celsius
+    Fahrenheit
+    Kelvin
+    Rankine
+}
+
+pub fn TempScale.parse(s: str) -> TempScale {
+    if s == "fahrenheit" { .Fahrenheit }
+    else if s == "kelvin" { .Kelvin }
+    else if s == "rankine" { .Rankine }
+    else { .Celsius }
+}
+
+pub fn TempScale.name(s: TempScale) -> str {
+    match s {
+        .Celsius => "celsius"
+        .Fahrenheit => "fahrenheit"
+        .Kelvin => "kelvin"
+        .Rankine => "rankine"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProcSort {
+    Cpu
+    Memory
+    Pid
+    Name
+    User
+    Threads
+}
+
+pub fn ProcSort.parse(s: str) -> ProcSort {
+    if s == "memory" { .Memory }
+    else if s == "pid" { .Pid }
+    else if s == "program" || s == "name" { .Name }
+    else if s == "user" { .User }
+    else if s == "threads" { .Threads }
+    else { .Cpu }
+}
+
+pub fn ProcSort.name(s: ProcSort) -> str {
+    match s {
+        .Cpu => "cpu lazy"
+        .Memory => "memory"
+        .Pid => "pid"
+        .Name => "program"
+        .User => "user"
+        .Threads => "threads"
+    }
+}
+
+pub fn ProcSort.next(s: ProcSort) -> ProcSort {
+    match s {
+        .Cpu => .Memory
+        .Memory => .Pid
+        .Pid => .Name
+        .Name => .User
+        .User => .Threads
+        .Threads => .Cpu
+    }
+}
+
+pub struct Config {
+    pub color_theme: str
+    pub theme_background: bool
+    pub truecolor: bool
+    pub force_tty: bool
+    pub vim_keys: bool
+    pub rounded_corners: bool
+    pub graph_symbol: Glyph
+    pub graph_symbol_cpu: Glyph
+    pub graph_symbol_mem: Glyph
+    pub graph_symbol_net: Glyph
+    pub shown_boxes: str
+    pub update_ms: u64
+    pub proc_sorting: ProcSort
+    pub proc_reversed: bool
+    pub proc_tree: bool
+    pub proc_mem_bytes: bool
+    pub proc_per_core: bool
+    pub proc_left: bool
+    pub proc_filter_kernel: bool
+    pub cpu_bottom: bool
+    pub show_uptime: bool
+    pub check_temp: bool
+    pub temp_scale: TempScale
+    pub base_10_sizes: bool
+    pub show_cpu_freq: bool
+    pub mem_graphs: bool
+    pub mem_below_net: bool
+    pub show_swap: bool
+    pub show_disks: bool
+    pub only_physical: bool
+    pub disks_filter: str
+    pub show_io_stat: bool
+    pub io_mode: bool
+    pub net_auto: bool
+    pub net_download: u64
+    pub net_upload: u64
+    pub net_iface: str
+    pub show_battery: bool
+    pub clock_format: str
+    pub presets: str
+}
+
+pub struct Loaded {
+    pub cfg: Config
+    pub kept: Vec<str>
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        color_theme: "Default",
+        theme_background: true,
+        truecolor: true,
+        force_tty: false,
+        vim_keys: false,
+        rounded_corners: true,
+        graph_symbol: .Braille,
+        graph_symbol_cpu: .Default,
+        graph_symbol_mem: .Default,
+        graph_symbol_net: .Default,
+        shown_boxes: "cpu mem net proc",
+        update_ms: 2000,
+        proc_sorting: .Cpu,
+        proc_reversed: false,
+        proc_tree: false,
+        proc_mem_bytes: true,
+        proc_per_core: false,
+        proc_left: false,
+        proc_filter_kernel: false,
+        cpu_bottom: false,
+        show_uptime: true,
+        check_temp: true,
+        temp_scale: .Celsius,
+        base_10_sizes: false,
+        show_cpu_freq: true,
+        mem_graphs: true,
+        mem_below_net: false,
+        show_swap: true,
+        show_disks: true,
+        only_physical: true,
+        disks_filter: "",
+        show_io_stat: true,
+        io_mode: false,
+        net_auto: true,
+        net_download: 100,
+        net_upload: 100,
+        net_iface: "",
+        show_battery: true,
+        clock_format: "%X",
+        presets: "",
+    }
+}
+
+pub fn shows(cfg: Config, name: str) -> bool {
+    for part in cfg.shown_boxes.split(" ") {
+        if part == name { return true }
+    }
+    false
+}
+
+pub fn update_wait_ms(cfg: Config) -> u64 {
+    if cfg.update_ms < 100 { 100 } else if cfg.update_ms > 60_000 { 60_000 } else { cfg.update_ms }
+}
+
+priv fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_bool(s: str) -> bool {
+    let t = s.trim()
+    t == "true" || t == "True" || t == "yes" || t == "1"
+}
+
+priv fn apply_key(mut cfg: Config, key: str, value: str) -> bool {
+    if key == "color_theme" { cfg.color_theme = unquote(value); true }
+    else if key == "theme_background" { cfg.theme_background = parse_bool(value); true }
+    else if key == "truecolor" { cfg.truecolor = parse_bool(value); true }
+    else if key == "force_tty" { cfg.force_tty = parse_bool(value); true }
+    else if key == "vim_keys" { cfg.vim_keys = parse_bool(value); true }
+    else if key == "rounded_corners" { cfg.rounded_corners = parse_bool(value); true }
+    else if key == "graph_symbol" { cfg.graph_symbol = Glyph.parse(unquote(value)); true }
+    else if key == "graph_symbol_cpu" { cfg.graph_symbol_cpu = Glyph.parse(unquote(value)); true }
+    else if key == "graph_symbol_mem" { cfg.graph_symbol_mem = Glyph.parse(unquote(value)); true }
+    else if key == "graph_symbol_net" { cfg.graph_symbol_net = Glyph.parse(unquote(value)); true }
+    else if key == "shown_boxes" { cfg.shown_boxes = unquote(value); true }
+    else if key == "update_ms" { cfg.update_ms = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => cfg.update_ms }; true }
+    else if key == "proc_sorting" { cfg.proc_sorting = ProcSort.parse(unquote(value)); true }
+    else if key == "proc_reversed" { cfg.proc_reversed = parse_bool(value); true }
+    else if key == "proc_tree" { cfg.proc_tree = parse_bool(value); true }
+    else if key == "proc_mem_bytes" { cfg.proc_mem_bytes = parse_bool(value); true }
+    else if key == "proc_per_core" { cfg.proc_per_core = parse_bool(value); true }
+    else if key == "proc_left" { cfg.proc_left = parse_bool(value); true }
+    else if key == "proc_filter_kernel" { cfg.proc_filter_kernel = parse_bool(value); true }
+    else if key == "cpu_bottom" { cfg.cpu_bottom = parse_bool(value); true }
+    else if key == "show_uptime" { cfg.show_uptime = parse_bool(value); true }
+    else if key == "check_temp" { cfg.check_temp = parse_bool(value); true }
+    else if key == "temp_scale" { cfg.temp_scale = TempScale.parse(unquote(value)); true }
+    else if key == "base_10_sizes" { cfg.base_10_sizes = parse_bool(value); true }
+    else if key == "show_cpu_freq" { cfg.show_cpu_freq = parse_bool(value); true }
+    else if key == "mem_graphs" { cfg.mem_graphs = parse_bool(value); true }
+    else if key == "mem_below_net" { cfg.mem_below_net = parse_bool(value); true }
+    else if key == "show_swap" { cfg.show_swap = parse_bool(value); true }
+    else if key == "show_disks" { cfg.show_disks = parse_bool(value); true }
+    else if key == "only_physical" { cfg.only_physical = parse_bool(value); true }
+    else if key == "disks_filter" { cfg.disks_filter = unquote(value); true }
+    else if key == "show_io_stat" { cfg.show_io_stat = parse_bool(value); true }
+    else if key == "io_mode" { cfg.io_mode = parse_bool(value); true }
+    else if key == "net_auto" { cfg.net_auto = parse_bool(value); true }
+    else if key == "net_download" { cfg.net_download = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => cfg.net_download }; true }
+    else if key == "net_upload" { cfg.net_upload = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => cfg.net_upload }; true }
+    else if key == "net_iface" { cfg.net_iface = unquote(value); true }
+    else if key == "show_battery" { cfg.show_battery = parse_bool(value); true }
+    else if key == "clock_format" { cfg.clock_format = unquote(value); true }
+    else if key == "presets" { cfg.presets = unquote(value); true }
+    else { false }
+}
+
+pub fn parse_config(text: str) -> Loaded {
+    let cfg = Config.default()
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") {
+            kept.push(line.clone())
+            continue
+        }
+        let eq = trimmed.find("=") catch { NotFound {} => { kept.push(line.clone()); continue } }
+        let key = trimmed[0..eq].trim()
+        let value = trimmed[eq + 1..trimmed.len()]
+        if !apply_key(mut cfg, key, value) { kept.push(line.clone()) }
+    }
+    Loaded { cfg, kept }
+}
+
+priv fn bool_text(v: bool) -> str { if v { "true" } else { "false" } }
+
+priv fn push_line(mut s: std.bytes.Bytes, line: str) {
+    s.push_str(line)
+    s.push_str("\n")
+}
+
+pub fn write_config(cfg: Config, kept: Vec<str>) -> str {
+    let s = std.bytes.Bytes.new()
+    push_line(mut s, "# Config file for btop $VERSION (Blood)")
+    push_line(mut s, "color_theme = \"${cfg.color_theme}\"")
+    push_line(mut s, "theme_background = ${bool_text(cfg.theme_background)}")
+    push_line(mut s, "truecolor = ${bool_text(cfg.truecolor)}")
+    push_line(mut s, "force_tty = ${bool_text(cfg.force_tty)}")
+    push_line(mut s, "vim_keys = ${bool_text(cfg.vim_keys)}")
+    push_line(mut s, "rounded_corners = ${bool_text(cfg.rounded_corners)}")
+    push_line(mut s, "graph_symbol = \"${Glyph.name(cfg.graph_symbol)}\"")
+    push_line(mut s, "graph_symbol_cpu = \"${Glyph.name(cfg.graph_symbol_cpu)}\"")
+    push_line(mut s, "graph_symbol_mem = \"${Glyph.name(cfg.graph_symbol_mem)}\"")
+    push_line(mut s, "graph_symbol_net = \"${Glyph.name(cfg.graph_symbol_net)}\"")
+    push_line(mut s, "shown_boxes = \"${cfg.shown_boxes}\"")
+    push_line(mut s, "update_ms = ${cfg.update_ms}")
+    push_line(mut s, "proc_sorting = \"${ProcSort.name(cfg.proc_sorting)}\"")
+    push_line(mut s, "proc_reversed = ${bool_text(cfg.proc_reversed)}")
+    push_line(mut s, "proc_tree = ${bool_text(cfg.proc_tree)}")
+    push_line(mut s, "proc_mem_bytes = ${bool_text(cfg.proc_mem_bytes)}")
+    push_line(mut s, "proc_per_core = ${bool_text(cfg.proc_per_core)}")
+    push_line(mut s, "proc_left = ${bool_text(cfg.proc_left)}")
+    push_line(mut s, "proc_filter_kernel = ${bool_text(cfg.proc_filter_kernel)}")
+    push_line(mut s, "cpu_bottom = ${bool_text(cfg.cpu_bottom)}")
+    push_line(mut s, "show_uptime = ${bool_text(cfg.show_uptime)}")
+    push_line(mut s, "check_temp = ${bool_text(cfg.check_temp)}")
+    push_line(mut s, "temp_scale = \"${TempScale.name(cfg.temp_scale)}\"")
+    push_line(mut s, "base_10_sizes = ${bool_text(cfg.base_10_sizes)}")
+    push_line(mut s, "show_cpu_freq = ${bool_text(cfg.show_cpu_freq)}")
+    push_line(mut s, "mem_graphs = ${bool_text(cfg.mem_graphs)}")
+    push_line(mut s, "mem_below_net = ${bool_text(cfg.mem_below_net)}")
+    push_line(mut s, "show_swap = ${bool_text(cfg.show_swap)}")
+    push_line(mut s, "show_disks = ${bool_text(cfg.show_disks)}")
+    push_line(mut s, "only_physical = ${bool_text(cfg.only_physical)}")
+    push_line(mut s, "disks_filter = \"${cfg.disks_filter}\"")
+    push_line(mut s, "show_io_stat = ${bool_text(cfg.show_io_stat)}")
+    push_line(mut s, "io_mode = ${bool_text(cfg.io_mode)}")
+    push_line(mut s, "net_auto = ${bool_text(cfg.net_auto)}")
+    push_line(mut s, "net_download = ${cfg.net_download}")
+    push_line(mut s, "net_upload = ${cfg.net_upload}")
+    push_line(mut s, "net_iface = \"${cfg.net_iface}\"")
+    push_line(mut s, "show_battery = ${bool_text(cfg.show_battery)}")
+    push_line(mut s, "clock_format = \"${cfg.clock_format}\"")
+    push_line(mut s, "presets = \"${cfg.presets}\"")
+    for line in kept { push_line(mut s, line) }
+    s.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub struct Preset {
+    pub boxes: str
+    pub proc_left: bool
+    pub cpu_bottom: bool
+    pub mem_below_net: bool
+    pub graph: Glyph
+}
+
+pub fn parse_presets(text: str) -> Vec<Preset> {
+    let out: Vec<Preset> = []
+    for chunk in text.split(" ") {
+        if chunk.len() == 0 { continue }
+        let boxes = ""
+        let proc_left = false
+        let cpu_bottom = false
+        let mem_below_net = false
+        let graph = Glyph.Default
+        let first = true
+        for item in chunk.split(",") {
+            let bits = item.split(":")
+            if bits.len() == 0 { continue }
+            let name = bits[0]
+            let pos = if bits.len() > 1 { bits[1] } else { "0" }
+            let glyph = if bits.len() > 2 { Glyph.parse(bits[2]) } else { Glyph.Default }
+            if glyph is .Default { } else { graph = glyph }
+            if first { boxes = name.clone(); first = false } else { boxes = "$boxes $name" }
+            if pos == "1" {
+                if name == "proc" { proc_left = true }
+                else if name == "cpu" { cpu_bottom = true }
+                else if name == "mem" { mem_below_net = true }
+            }
+        }
+        if boxes.len() > 0 {
+            out.push(Preset { boxes, proc_left, cpu_bottom, mem_below_net, graph })
+        }
+    }
+    out
+}
+
+pub fn apply_preset(mut cfg: Config, index: u64) {
+    let presets = parse_presets(cfg.presets)
+    if index >= presets.len() { return }
+    let p = presets[index]
+    cfg.shown_boxes = p.boxes.clone()
+    cfg.proc_left = p.proc_left
+    cfg.cpu_bottom = p.cpu_bottom
+    cfg.mem_below_net = p.mem_below_net
+    if p.graph is .Default { } else { cfg.graph_symbol = p.graph }
+}

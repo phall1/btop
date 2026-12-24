@@ -1,0 +1,178 @@
+namespace btop
+
+test "cpu busy excludes idle and iowait" {
+    let t = CpuTimes { user: 10, nice: 0, system: 5, idle: 80, iowait: 5, irq: 0, softirq: 0, steal: 0 }
+    assert t.busy() == 15
+    assert t.total() == 100
+    assert permille(t.busy(), t.total()) == 150
+}
+
+test "counter wrap does not spike" {
+    assert counter_delta(100, 140) == 40
+    assert counter_delta(100, 10) == 10
+}
+
+test "proc stat keeps the aggregate and the cores" {
+    let text = "cpu  10 0 5 80 5 0 0 0 0 0\ncpu0 6 0 2 40 2 0 0 0 0 0\ncpu1 4 0 3 40 3 0 0 0 0 0\n"
+    let cpu = parse_proc_stat(text)
+    assert cpu.total.user == 10
+    assert cpu.cores.len() == 2
+    assert cpu.cores[1].system == 3
+}
+
+test "meminfo prefers available and counts reclaimable cache" {
+    let text = "MemTotal:       1000 kB\nMemFree:         100 kB\nMemAvailable:    400 kB\nBuffers:          10 kB\nCached:          200 kB\nSReclaimable:     50 kB\nSwapTotal:       200 kB\nSwapFree:        150 kB\n"
+    let m = parse_meminfo(text)
+    assert m.total == 1000 * 1024
+    assert m.available == 400 * 1024
+    assert m.cached == 250 * 1024
+    assert m.swap_free == 150 * 1024
+}
+
+test "netdev skips the header and reads rx and tx" {
+    let text = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n    lo: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n"
+    let nets = parse_netdev(text)
+    assert nets.len() == 2
+    assert nets[0].name == "eth0"
+    assert nets[0].rx == 1000
+    assert nets[0].tx == 2000
+}
+
+test "pid stat survives a comm with spaces" {
+    let parsed = parse_proc_pid_stat("12 (my proc) S 1 0 0 0 0 0 0 0 0 0 8 4 0 0 20 0 3 0 0 0 9")
+    if parsed is .None { assert false }
+    let st = parsed ?? ProcStat { pid: 0, name: "", state: "", ppid: 0, utime: 0, stime: 0, threads: 0, rss_pages: 0 }
+    assert st.pid == 12
+    assert st.name == "my proc"
+    assert st.state == "S"
+    assert st.ppid == 1
+    assert st.utime == 8
+    assert st.stime == 4
+    assert st.threads == 3
+    assert st.rss_pages == 9
+}
+
+test "pmset battery line" {
+    let parsed = parse_pmset("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t87%; discharging; 3:42 remaining present: true\n")
+    if parsed is .None { assert false }
+    let b = parsed ?? BatterySample { name: "", percent: 0, status: "", watts_milli: .None }
+    assert b.percent == 87
+    assert b.status == "discharging"
+}
+
+test "config round trip keeps an unknown line" {
+    let loaded = parse_config("update_ms = 1500\ncolor_theme = \"Nord\"\ncustom_cpu_name = \"box\"\n")
+    assert loaded.cfg.update_ms == 1500
+    assert loaded.cfg.color_theme == "Nord"
+    assert loaded.kept.len() == 1
+    let again = parse_config(write_config(loaded.cfg, loaded.kept))
+    assert again.cfg.update_ms == 1500
+    assert again.cfg.color_theme == "Nord"
+}
+
+test "preset moves proc to the left" {
+    let cfg = Config.default()
+    cfg.presets = "cpu:0:braille,proc:1:tty"
+    apply_preset(mut cfg, 0)
+    assert cfg.proc_left
+    assert cfg.graph_symbol is .Tty
+    assert shows(cfg, "proc")
+}
+
+test "bytes and uptime" {
+    assert bytes_text(1536, false) == "1.5 KiB"
+    assert bytes_text(100, false) == "100 B"
+    assert uptime_text(90061) == "1d 01:01:01"
+    assert load_text(1520) == "1.52"
+}
+
+test "braille graph is a row of braille for a full signal" {
+    let values = [1000u64, 1000, 1000, 1000]
+    let rows = render(values, 2, 1, .Braille)
+    assert rows.len() == 1
+    assert rows[0].len() > 0
+    assert rows[0].byte(0) == 0xE2
+}
+
+test "rates use the previous counters" {
+    let prev = Counters.empty()
+    prev.cpu = CpuTimes { user: 0, nice: 0, system: 0, idle: 100, iowait: 0, irq: 0, softirq: 0, steal: 0 }
+    let snap = Snapshot.empty()
+    snap.cpu.total = CpuTimes { user: 50, nice: 0, system: 0, idle: 150, iowait: 0, irq: 0, softirq: 0, steal: 0 }
+    snap.cpu.cores.push(snap.cpu.total)
+    let rates = rates_between(prev, snap, 1_000_000_000)
+    assert rates.cpu_permille == 500
+}
+
+test "process filter and tree keep the child under its parent" {
+    let parent = ProcSample { pid: 1, ppid: 0, uid: 0, user: "root", name: "init", cmd: "init", state: "S", threads: 1, cpu_ns: 0, rss: 10, kernel: false }
+    let child = ProcSample { pid: 2, ppid: 1, uid: 1, user: "ada", name: "sshd", cmd: "sshd", state: "S", threads: 1, cpu_ns: 0, rss: 20, kernel: false }
+    let cfg = Config.default()
+    cfg.proc_tree = true
+    let rows = proc_rows([ProcSample.duplicate(parent), ProcSample.duplicate(child)], Rates.empty(), cfg, "sshd")
+    assert rows.len() == 1
+    assert rows[0].name == "sshd"
+    cfg.proc_tree = true
+    let all = proc_rows([parent, child], Rates.empty(), cfg, "")
+    assert all.len() == 2
+    assert all[0].pid == 1
+    assert all[1].depth == 1
+}
+
+test "darwin cp_times and loadavg and iflist" {
+    let raw: Vec<u8> = []
+    for _ in 0..32 { raw.push(0) }
+    raw[0] = 10
+    raw[8] = 1
+    raw[16] = 4
+    raw[24] = 85
+    let cores = darwin_cp_times(raw.view_of())
+    assert cores.len() == 1
+    assert cores[0].user == 10
+    assert cores[0].idle == 85
+    let load: Vec<u8> = []
+    for _ in 0..24 { load.push(0) }
+    load[0] = 100
+    load[16] = 1
+    let parsed = darwin_load(load.view_of())
+    assert parsed.0 == 1000 * 100
+}
+
+test "theme hex and args" {
+    let parsed = parse_hex("#50f060")
+    if parsed is .None { assert false }
+    let c = parsed ?? tui.Color.default()
+    assert c == tui.Color.hex(0x50f060)
+    let cli = parse_args(["-u", "500", "-f", "sshd", "--tty"])
+    if cli is .Run { opts } {
+        assert opts.update_ms == .Some(500)
+        assert opts.filter == "sshd"
+        assert opts.tty
+    } else {
+        assert false
+    }
+    assert parse_args(["--version"]) is .Version
+}
+
+test "linux collect reads this machine" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, std.mem.Arena, VfsSys } {
+        let snap = linux_collect() catch { ProbeError.Io { .. } | ProbeError.Parse { .. } => Snapshot.empty() }
+        assert snap.mem.total > 0
+        assert snap.cpu.cores.len() > 0
+        assert snap.procs.len() > 0
+        assert snap.hostname.len() > 0
+    }
+}
+
+test "draw names the selected process" {
+    let state = State.new(move Config.default(), move [], move Palette.default())
+    state.snap.procs.push(ProcSample { pid: 7, ppid: 1, uid: 1, user: "ada", name: "sshd", cmd: "sshd", state: "S", threads: 1, cpu_ns: 0, rss: 4096, kernel: false })
+    state.snap.cpu.model = "test cpu"
+    state.selected = 7
+    state.clock = "12:00:00"
+    let app = tui.TestApp.new<Msg>(100, 28)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("sshd")
+    assert app.contains("cpu")
+}

@@ -1,0 +1,212 @@
+/// Linux readings from `/proc` and `/sys`. `statvfs` is the only extra C call.
+namespace btop
+
+@repr(C)
+struct StatVfs {
+    bsize: u64
+    frsize: u64
+    blocks: u64
+    bfree: u64
+    bavail: u64
+    files: u64
+    ffree: u64
+    favail: u64
+    fsid: u64
+    flag: u64
+    namemax: u64
+    spare: [u64; 6]
+}
+
+priv extern service VfsSys {
+    @target(os: "linux")
+    fn statvfs(path: std.ffi.CStr, mut buf: StatVfs) -> i32 = "statvfs"
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn stat_mount(path: str) -> Option<StatVfs> needs { std.os.Libc, std.mem.Arena, VfsSys } {
+    if !(std.os.target() is .Linux) { return .None }
+    let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+    let buf = StatVfs {
+        bsize: 0, frsize: 0, blocks: 0, bfree: 0, bavail: 0, files: 0, ffree: 0, favail: 0,
+        fsid: 0, flag: 0, namemax: 0, spare: [0; 6],
+    }
+    let rc = VfsSys.statvfs(c, mut buf)
+    if rc == 0 && buf.frsize > 0 { .Some(buf) } else { .None }
+}
+
+priv fn io_for(ios: Vec<DiskIo>, dev: str) -> DiskIo {
+    let base = dev.clone()
+    let slash = dev.rfind("/") catch { NotFound {} => 0 }
+    if slash > 0 || dev.starts_with("/") { base = dev[slash + 1..dev.len()].clone() }
+    let found = DiskIo { name: base.clone(), read_bytes: 0, write_bytes: 0, io_ms: 0 }
+    for io in ios {
+        if io.name == base || base.starts_with(io.name) {
+            if io.read_bytes + io.write_bytes >= found.read_bytes + found.write_bytes {
+                found = DiskIo { name: io.name.clone(), read_bytes: io.read_bytes, write_bytes: io.write_bytes, io_ms: io.io_ms }
+            }
+        }
+    }
+    found
+}
+
+priv fn digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn uid_of(status: str) -> u64 {
+    for line in status.lines() {
+        if line.starts_with("Uid:") { return field_u64(fields(line), 1) }
+    }
+    0
+}
+
+priv fn user_name(users: Map<u64, str>, uid: u64) -> str {
+    users.get_cloned(uid) ?? "$uid"
+}
+
+priv fn collect_procs(users: Map<u64, str>, tick_ns: u64, page: u64) -> Vec<ProcSample> needs { std.sys.Fs } {
+    let out: Vec<ProcSample> = []
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if !digits(entry.name) { continue }
+        let pid = std.num.parse_u64(entry.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let stat = read_text("/proc/${entry.name}/stat")
+        if parse_proc_pid_stat(stat) is .None { continue }
+        let st = parse_proc_pid_stat(stat) ?? ProcStat { pid: 0, name: "", state: "", ppid: 0, utime: 0, stime: 0, threads: 0, rss_pages: 0 }
+        if st.pid == 0 { continue }
+        let cmd_bytes = read_bytes("/proc/${entry.name}/cmdline")
+        let cmd = cmdline_text(cmd_bytes.view_of())
+        let kernel = cmd.len() == 0
+        let status = read_text("/proc/${entry.name}/status")
+        let uid = uid_of(status)
+        let name = if st.name.len() > 0 { st.name.clone() } else { entry.name.clone() }
+        out.push(ProcSample {
+            pid,
+            ppid: st.ppid,
+            uid,
+            user: user_name(users, uid),
+            name,
+            cmd: if cmd.len() > 0 { cmd } else { name.clone() },
+            state: st.state.clone(),
+            threads: if st.threads == 0 { 1 } else { st.threads },
+            cpu_ns: std.u64.saturating_mul(st.utime + st.stime, tick_ns),
+            rss: std.u64.saturating_mul(st.rss_pages, page),
+            kernel,
+        })
+    }
+    out
+}
+
+priv fn cpu_mhz() -> u64 needs { std.sys.Fs } {
+    let sys = read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+    let khz = std.num.parse_u64(sys.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if khz > 0 { return khz / 1000 }
+    cpuinfo_mhz(read_text("/proc/cpuinfo"))
+}
+
+priv fn cpu_temp_milli() -> Option<i64> needs { std.sys.Fs } {
+    let hw = std.sys.Fs.list("/sys/class/hwmon") catch { std.sys.IoError { .. } => return .None }
+    let best: Option<i64> = .None
+    for entry in hw {
+        let name = read_text("/sys/class/hwmon/${entry.name}/name")
+        let interesting = name.contains("coretemp") || name.contains("k10temp") || name.contains("zenpower") || name.contains("cpu")
+        if !interesting { continue }
+        let raw = read_text("/sys/class/hwmon/${entry.name}/temp1_input")
+        let milli = std.num.parse_i64(raw.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if best is .None || name.contains("coretemp") || name.contains("k10temp") { best = .Some(milli) }
+    }
+    best
+}
+
+priv fn battery() -> Option<BatterySample> needs { std.sys.Fs } {
+    let list = std.sys.Fs.list("/sys/class/power_supply") catch { std.sys.IoError { .. } => return .None }
+    for entry in list {
+        let kind = read_text("/sys/class/power_supply/${entry.name}/type").trim().clone()
+        if kind != "Battery" { continue }
+        let percent = std.num.parse_u64(read_text("/sys/class/power_supply/${entry.name}/capacity").trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let status = read_text("/sys/class/power_supply/${entry.name}/status").trim().clone()
+        let uw = std.num.parse_i64(read_text("/sys/class/power_supply/${entry.name}/power_now").trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let watts = if uw == 0 { Option<i64>.None } else { Option<i64>.Some(uw / 1000) }
+        return .Some(BatterySample { name: entry.name.clone(), percent, status: if status.len() == 0 { "unknown" } else { status }, watts_milli: watts })
+    }
+    .None
+}
+
+priv fn gpus() -> Vec<GpuSample> needs { std.sys.Fs } {
+    let out: Vec<GpuSample> = []
+    let cards = std.sys.Fs.list("/sys/class/drm") catch { std.sys.IoError { .. } => return out }
+    for entry in cards {
+        if !entry.name.starts_with("card") { continue }
+        if entry.name.contains("-") { continue }
+        let busy = std.num.parse_u64(read_text("/sys/class/drm/${entry.name}/device/gpu_busy_percent").trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let pm = if busy > 100 { 1000 } else { busy * 10 }
+        out.push(GpuSample { name: entry.name.clone(), busy_permille: pm })
+    }
+    out
+}
+
+pub fn linux_collect() -> Snapshot needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.mem.Arena, VfsSys } fails { ProbeError } {
+    if !(std.os.target() is .Linux) { fail probe_io("linux") }
+    let stat = read_text("/proc/stat")
+    if stat.len() == 0 { fail probe_io("/proc/stat") }
+    let cpu = parse_proc_stat(stat)
+    let loads = parse_loadavg(read_text("/proc/loadavg"))
+    cpu.load1_milli = loads.0
+    cpu.load5_milli = loads.1
+    cpu.load15_milli = loads.2
+    cpu.uptime_sec = parse_uptime(read_text("/proc/uptime"))
+    cpu.model = cpuinfo_model(read_text("/proc/cpuinfo"))
+    cpu.mhz = cpu_mhz()
+    cpu.temp_milli_c = cpu_temp_milli()
+    let mem = parse_meminfo(read_text("/proc/meminfo"))
+    let ios = parse_diskstats(read_text("/proc/diskstats"))
+    let mounts = parse_mounts(read_text("/proc/mounts"))
+    let disks: Vec<DiskSample> = []
+    for m in mounts {
+        if m.mount.starts_with("/proc") || m.mount.starts_with("/sys") || m.mount.starts_with("/dev") { continue }
+        let st = stat_mount(m.mount)
+        let total = if st is .Some(v) { std.u64.saturating_mul(v.blocks, v.frsize) } else { 0 }
+        let free = if st is .Some(v) { std.u64.saturating_mul(v.bavail, v.frsize) } else { 0 }
+        let used = if total > free { total - free } else { 0 }
+        let io = io_for(ios, m.dev)
+        disks.push(DiskSample {
+            name: io.name.clone(),
+            mount: m.mount.clone(),
+            fstype: m.fstype.clone(),
+            total,
+            used,
+            free,
+            read_bytes: io.read_bytes,
+            write_bytes: io.write_bytes,
+            io_ms: io.io_ms,
+            physical: !virtual_fs(m.fstype),
+        })
+    }
+    let tick = 10_000_000
+    let users = parse_passwd(read_text("/etc/passwd"))
+    let host = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "" }
+    let user = std.sys.Env.var("USER") ?? ""
+    Snapshot {
+        cpu,
+        mem,
+        disks,
+        nets: parse_netdev(read_text("/proc/net/dev")),
+        procs: collect_procs(users, tick, 4096),
+        battery: battery(),
+        gpus: gpus(),
+        hostname: host,
+        username: user,
+    }
+}

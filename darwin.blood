@@ -1,0 +1,367 @@
+/// macOS readings. Decoders are byte arithmetic over the kernel records, so tests feed
+/// synthetic buffers on any host. The `extern service` calls are macOS-only.
+namespace btop
+
+pub const KINFO_SIZE: u64 = 648
+priv const KI_STAT: u64 = 36
+priv const KI_PID: u64 = 40
+priv const KI_COMM: u64 = 243
+priv const KI_COMM_LEN: u64 = 17
+priv const KI_EUID: u64 = 420
+priv const KI_PPID: u64 = 560
+pub const TASKINFO_SIZE: u64 = 96
+priv const TI_RESIDENT: u64 = 8
+priv const TI_USER: u64 = 16
+priv const TI_SYSTEM: u64 = 24
+priv const TI_THREADS: u64 = 84
+pub const STATFS_SIZE: u64 = 2168
+priv const SF_BSIZE: u64 = 0
+priv const SF_BLOCKS: u64 = 8
+priv const SF_BFREE: u64 = 16
+priv const SF_BAVAIL: u64 = 24
+priv const SF_FSTYPE: u64 = 72
+priv const SF_MNTON: u64 = 88
+priv const SF_MNTFROM: u64 = 1112
+priv const CTL_NET: i32 = 4
+priv const PF_ROUTE: i32 = 17
+priv const NET_RT_IFLIST2: i32 = 6
+priv const RTM_IFINFO2: u8 = 0x12
+priv const RTA_IFP: i32 = 0x10
+priv const AF_LINK: u8 = 18
+
+@repr(C)
+struct SmallBuf { b: [u8; 256] }
+
+@repr(C)
+struct KinfoBuf { b: [u8; 648] }
+
+@derive(Copy)
+@repr(C)
+struct Timebase { numer: u32, denom: u32 }
+
+priv extern service DarwinHost {
+    @target(os: "macos")
+    fn sysctlbyname(name: std.ffi.CStr, mut out: SmallBuf, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos")
+    fn sysctl_kinfo(mut mib: [i32], mut out: KinfoBuf, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctl"
+    @target(os: "macos")
+    fn sysctl_raw(mut mib: [i32], @ptr mut out: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctl"
+    @target(os: "macos")
+    fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids"
+    @target(os: "macos")
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo"
+    @target(os: "macos")
+    fn proc_pidpath(pid: i32, @ptr mut buf: [u8], bufsize: u32) -> i32 = "proc_pidpath"
+    @target(os: "macos")
+    fn getfsstat(@ptr mut buf: [u8], bufsize: i32, flags: i32) -> i32 = "getfsstat"
+    @target(os: "macos")
+    fn mach_timebase_info(mut info: Timebase) -> i32 = "mach_timebase_info"
+}
+
+pub struct DarwinProc {
+    pub pid: u64
+    pub ppid: u64
+    pub uid: u64
+    pub name: str
+    pub state: str
+}
+
+pub fn darwin_kinfo(rec: [u8]) -> Option<DarwinProc> {
+    if rec.len < KINFO_SIZE { return .None }
+    let pid = le_u32(rec, KI_PID).to_u64()
+    if pid == 0 { return .None }
+    let stat = rec[KI_STAT]
+    let state = if stat == 1 { "I" } else if stat == 2 { "R" } else if stat == 3 { "S" } else if stat == 4 { "T" } else if stat == 5 { "Z" } else { "?" }
+    .Some(DarwinProc {
+        pid,
+        ppid: le_u32(rec, KI_PPID).to_u64(),
+        uid: le_u32(rec, KI_EUID).to_u64(),
+        name: cstr_at(rec, KI_COMM, KI_COMM_LEN),
+        state,
+    })
+}
+
+pub fn darwin_task_ns(ti: [u8], numer: u64, denom: u64) -> (u64, u64, u64) {
+    if ti.len < TASKINFO_SIZE { return (0, 0, 0) }
+    let ticks = std.u64.saturating_add(le_u64(ti, TI_USER), le_u64(ti, TI_SYSTEM))
+    let d = if denom == 0 { 1 } else { denom }
+    let ns = std.u64.saturating_add(std.u64.saturating_mul(ticks / d, numer), (ticks % d) * numer / d)
+    (ns, le_u64(ti, TI_RESIDENT), le_u32(ti, TI_THREADS).to_u64())
+}
+
+pub fn darwin_load(b: [u8]) -> (u64, u64, u64) {
+    if b.len < 24 { return (0, 0, 0) }
+    let scale = le_u64(b, 16)
+    if scale == 0 { return (0, 0, 0) }
+    (le_u32(b, 0).to_u64() * 1000 / scale, le_u32(b, 4).to_u64() * 1000 / scale, le_u32(b, 8).to_u64() * 1000 / scale)
+}
+
+pub fn darwin_cp_times(b: [u8]) -> Vec<CpuTimes> {
+    let out: Vec<CpuTimes> = []
+    let i = 0u64
+    while i + 32 <= b.len {
+        out.push(CpuTimes {
+            user: le_u64(b, i),
+            nice: le_u64(b, i + 8),
+            system: le_u64(b, i + 16),
+            idle: le_u64(b, i + 24),
+            iowait: 0, irq: 0, softirq: 0, steal: 0,
+        })
+        i += 32
+    }
+    out
+}
+
+pub fn darwin_statfs(rec: [u8]) -> Option<DiskSample> {
+    if rec.len < STATFS_SIZE { return .None }
+    let bsize = le_u32(rec, SF_BSIZE).to_u64()
+    if bsize == 0 { return .None }
+    let blocks = le_u64(rec, SF_BLOCKS)
+    let bfree = le_u64(rec, SF_BFREE)
+    let bavail = le_u64(rec, SF_BAVAIL)
+    let total = std.u64.saturating_mul(blocks, bsize)
+    let free = std.u64.saturating_mul(bavail, bsize)
+    let used = if total > std.u64.saturating_mul(bfree, bsize) { total - std.u64.saturating_mul(bfree, bsize) } else { 0 }
+    let fstype = cstr_at(rec, SF_FSTYPE, 16)
+    let mount = cstr_at(rec, SF_MNTON, 1024)
+    let dev = cstr_at(rec, SF_MNTFROM, 1024)
+    if mount.len() == 0 { return .None }
+    .Some(DiskSample {
+        name: dev.clone(),
+        mount,
+        fstype: fstype.clone(),
+        total,
+        used,
+        free,
+        read_bytes: 0,
+        write_bytes: 0,
+        io_ms: 0,
+        physical: !virtual_fs(fstype),
+    })
+}
+
+priv fn sa_align(n: u64) -> u64 {
+    if n == 0 { 4 } else { (n + 3) / 4 * 4 }
+}
+
+/// `NET_RT_IFLIST2` buffer: one `if_msghdr2` per interface, name in the following `sockaddr_dl`.
+pub fn darwin_iflist(b: [u8]) -> Vec<NetSample> {
+    let out: Vec<NetSample> = []
+    let at = 0u64
+    while at + 32 <= b.len {
+        let msglen = le_u32(b, at).to_u64() & 0xffff
+        if msglen < 32 || at + msglen > b.len { break }
+        let kind = b[at + 3]
+        if kind == RTM_IFINFO2 {
+            let addrs = le_u32(b, at + 4).to_i32()
+            let rx = le_u64(b, at + 96)
+            let tx = le_u64(b, at + 104)
+            let name = ""
+            if (addrs & RTA_IFP) != 0 && at + 32 < b.len {
+                let sa = at + 112
+                if sa + 8 < b.len && b[sa + 1] == AF_LINK {
+                    let nlen = b[sa + 5].to_u64()
+                    name = cstr_at(b, sa + 8, nlen)
+                }
+            }
+            if name.len() > 0 {
+                out.push(NetSample { name, rx, tx })
+            }
+        }
+        at += msglen
+        let _ = sa_align(at)
+    }
+    out
+}
+
+priv fn named(name: str) -> (SmallBuf, u64) needs { std.os.Libc, std.mem.Arena, DarwinHost } {
+    let buf = SmallBuf { b: [0; 256] }
+    if !(std.os.target() is .MacOs) { return (buf, 0) }
+    let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return (buf, 0) }
+    let len: u64 = 256
+    let rc = DarwinHost.sysctlbyname(c, mut buf, mut len, 0, 0)
+    if rc == 0 { (buf, if len < 256 { len } else { 256 }) } else { (buf, 0) }
+}
+
+priv fn named_u64(name: str) -> u64 needs { std.os.Libc, std.mem.Arena, DarwinHost } {
+    let (buf, len) = named(name)
+    if len >= 8 { le_u64(buf.b[0..len], 0) } else if len >= 4 { le_u32(buf.b[0..len], 0).to_u64() } else { 0 }
+}
+
+priv fn users() -> Map<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    let m = parse_passwd(std.sys.Fs.read_text("/etc/passwd") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+    if !(std.os.target() is .MacOs) { return m }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/dscl",
+        args: [".", "-list", "/Users", "UniqueID"],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 2_000_000_000,
+    }
+    let text = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return m }
+    let extra = parse_dscl(text.stdout)
+    extra.for_each(|uid: u64, name: str| { if !m.contains(uid) { m.insert(uid, name.clone()) } })
+    m
+}
+
+pub fn darwin_collect() -> Snapshot needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock, std.mem.Arena, DarwinHost } fails { ProbeError } {
+    if !(std.os.target() is .MacOs) { fail probe_io("macos") }
+    let ncpu = named_u64("hw.ncpu")
+    let times_len = if ncpu == 0 { 32 } else { ncpu * 32 }
+    let raw = std.bytes.Bytes.with_capacity(if times_len < 4096 { 4096 } else { times_len })
+    let (small, slen) = named("kern.cp_times")
+    let cores = if slen >= 32 { darwin_cp_times(small.b[0..slen]) } else { [] }
+    let cpu = CpuSample.empty()
+    if cores.len() == 0 {
+        let (one, olen) = named("kern.cp_time")
+        if olen >= 32 {
+            let only = darwin_cp_times(one.b[0..olen])
+            if only.len() > 0 { cpu.total = only[0] }
+        }
+    } else {
+        for core in cores { 
+            cpu.total.user += core.user
+            cpu.total.nice += core.nice
+            cpu.total.system += core.system
+            cpu.total.idle += core.idle
+            cpu.cores.push(core)
+        }
+    }
+    let (loadb, llen) = named("vm.loadavg")
+    if llen >= 24 {
+        let loads = darwin_load(loadb.b[0..llen])
+        cpu.load1_milli = loads.0
+        cpu.load5_milli = loads.1
+        cpu.load15_milli = loads.2
+    }
+    let (boot, blen) = named("kern.boottime")
+    if blen >= 8 {
+        let boot_sec = le_u64(boot.b[0..blen], 0)
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        if now > boot_sec.to_i64() { cpu.uptime_sec = (now - boot_sec.to_i64()).to_u64() }
+    }
+    let (brand, brand_len) = named("machdep.cpu.brand_string")
+    cpu.model = if brand_len > 0 { cstr_at(brand.b[0..brand_len], 0, brand_len) } else { "" }
+    let hz = named_u64("hw.cpufrequency")
+    cpu.mhz = if hz > 1_000_000 { hz / 1_000_000 } else { 0 }
+    let page = named_u64("hw.pagesize")
+    let pages = if page == 0 { 4096 } else { page }
+    let total = named_u64("hw.memsize")
+    let free_pages = named_u64("vm.page_free_count")
+    let spec_pages = named_u64("vm.page_speculative_count")
+    let purge_pages = named_u64("vm.page_purgeable_count")
+    let free = std.u64.saturating_mul(free_pages, pages)
+    let cached = std.u64.saturating_add(std.u64.saturating_mul(spec_pages, pages), std.u64.saturating_mul(purge_pages, pages))
+    let available = if std.u64.saturating_add(free, cached) > total { total } else { std.u64.saturating_add(free, cached) }
+    let (swapb, swap_len) = named("vm.swapusage")
+    let swap_total = if swap_len >= 8 { le_u64(swapb.b[0..swap_len], 0) } else { 0 }
+    let swap_avail = if swap_len >= 16 { le_u64(swapb.b[0..swap_len], 8) } else { 0 }
+    let mem = MemSample { total, available, free, cached, buffers: 0, swap_total, swap_free: swap_avail }
+    let disks = darwin_disks()
+    let nets = darwin_nets()
+    let names = users()
+    let procs = darwin_procs(names)
+    let host = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "" }
+    let user = std.sys.Env.var("USER") ?? ""
+    let batt = darwin_battery()
+    let _ = raw
+    Snapshot {
+        cpu, mem, disks, nets, procs, battery: batt, gpus: [], hostname: host, username: user,
+    }
+}
+
+priv fn darwin_disks() -> Vec<DiskSample> needs { std.os.Libc, DarwinHost } {
+    let out: Vec<DiskSample> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let cap = 64u64
+    let buf = std.bytes.Bytes.with_capacity(cap * STATFS_SIZE)
+    let zeros: Vec<u8> = []
+    for _ in 0..cap * STATFS_SIZE { zeros.push(0) }
+    let n = DarwinHost.getfsstat(mut zeros.items.slice_mut(0, zeros.len()), (cap * STATFS_SIZE).to_i32(), 2)
+    if n <= 0 { return out }
+    let count = if n.to_u64() > cap { cap } else { n.to_u64() }
+    for i in 0..count {
+        let at = i * STATFS_SIZE
+        if darwin_statfs(zeros.view_of()[at..at + STATFS_SIZE]) is .Some(disk) {
+            if disk.mount != "/dev" { out.push(disk) }
+        }
+    }
+    let _ = buf
+    out
+}
+
+priv fn darwin_nets() -> Vec<NetSample> needs { std.os.Libc, DarwinHost } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let mib: [i32; 6] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+    let cap = 256u64 * 1024
+    let buf: Vec<u8> = []
+    for _ in 0..cap { buf.push(0) }
+    let len = cap
+    let rc = DarwinHost.sysctl_raw(mut mib, mut buf.items.slice_mut(0, buf.len()), mut len, 0, 0)
+    if rc != 0 || len == 0 { return [] }
+    let n = if len < cap { len } else { cap }
+    darwin_iflist(buf.view_of()[0..n])
+}
+
+priv fn darwin_procs(names: Map<u64, str>) -> Vec<ProcSample> needs { std.os.Libc, DarwinHost } {
+    let out: Vec<ProcSample> = []
+    if !(std.os.target() is .MacOs) { return out }
+    let tb = Timebase { numer: 1, denom: 1 }
+    let _ = DarwinHost.mach_timebase_info(mut tb)
+    let numer = if tb.numer == 0 { 1 } else { tb.numer.to_u64() }
+    let denom = if tb.denom == 0 { 1 } else { tb.denom.to_u64() }
+    let cap = 4096u64
+    let pids: Vec<i32> = []
+    for _ in 0..cap { pids.push(0) }
+    let n = DarwinHost.list_pids(mut pids.items.slice_mut(0, pids.len()), (cap * 4).to_i32())
+    if n <= 0 { return out }
+    let count = if n.to_u64() > cap { cap } else { n.to_u64() }
+    for i in 0..count {
+        let pid = pids[i]
+        if pid <= 0 { continue }
+        let mib: [i32; 4] = [1, 14, 1, pid]
+        let kbuf = KinfoBuf { b: [0; 648] }
+        let klen: u64 = KINFO_SIZE
+        let ok = DarwinHost.sysctl_kinfo(mut mib, mut kbuf, mut klen, 0, 0)
+        if ok != 0 { continue }
+        if darwin_kinfo(kbuf.b[0..KINFO_SIZE]) is .None { continue }
+        let info = darwin_kinfo(kbuf.b[0..KINFO_SIZE]) ?? continue
+        let task: Vec<u8> = []
+        for _ in 0..TASKINFO_SIZE { task.push(0) }
+        let got = DarwinHost.proc_pidinfo(pid, 4, 0, mut task.items.slice_mut(0, task.len()))
+        let (cpu_ns, rss, threads) = if got == TASKINFO_SIZE.to_i32() { darwin_task_ns(task.view_of(), numer, denom) } else { (0u64, 0u64, 1u64) }
+        let pathb: Vec<u8> = []
+        for _ in 0..1024 { pathb.push(0) }
+        let plen = DarwinHost.proc_pidpath(pid, mut pathb.items.slice_mut(0, pathb.len()), 1024)
+        let cmd = if plen > 0 { cstr_at(pathb.view_of(), 0, plen.to_u64()) } else { info.name.clone() }
+        out.push(ProcSample {
+            pid: info.pid,
+            ppid: info.ppid,
+            uid: info.uid,
+            user: names.get_cloned(info.uid) ?? "${info.uid}",
+            name: info.name.clone(),
+            cmd: if cmd.len() == 0 { info.name.clone() } else { cmd },
+            state: info.state.clone(),
+            threads: if threads == 0 { 1 } else { threads },
+            cpu_ns,
+            rss,
+            kernel: info.pid == 0,
+        })
+    }
+    out
+}
+
+priv fn darwin_battery() -> Option<BatterySample> needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/pmset",
+        args: ["-g", "batt"],
+        cwd: "/",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 1_000_000_000,
+    }
+    let ran = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None }
+    parse_pmset(ran.stdout)
+}

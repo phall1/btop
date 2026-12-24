@@ -1,0 +1,7 @@
+btop
+Copyright 2026 phall
+
+This is an independent rewrite in the Blood language, inspired by btop by
+Jakob P. <jakob@qvantnet.com> (https://github.com/aristocratos/btop), which is
+licensed under the Apache License 2.0. This repository does not contain that
+project's C++ sources.

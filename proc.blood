@@ -1,0 +1,127 @@
+/// Sort, filter and tree-fold the process table. Pure.
+namespace btop
+
+pub struct ProcRow {
+    pub pid: u64
+    pub depth: u64
+    pub name: str
+    pub user: str
+    pub cpu_permille: u64
+    pub rss: u64
+    pub threads: u64
+    pub state: str
+    pub cmd: str
+}
+
+priv fn wanted(p: ProcSample, cfg: Config, filter: str) -> bool {
+    if cfg.proc_filter_kernel && p.kernel { return false }
+    let f = filter.trim()
+    if f.len() == 0 { return true }
+    if "${p.pid}".contains(f) { return true }
+    p.name.contains(f) || p.cmd.contains(f) || p.user.contains(f)
+}
+
+priv fn cpu_of(rates: Rates, pid: u64, per_core: bool) -> u64 {
+    let base = rates.proc_cpu.lookup(pid) ?? 0
+    if !per_core { return base }
+    let scaled = std.u64.saturating_mul(base, rates.ncpu)
+    if scaled > 1000 { 1000 } else { scaled }
+}
+
+priv fn before(a: ProcSample, b: ProcSample, sort: ProcSort, rates: Rates) -> bool {
+    match sort {
+        .Memory => a.rss < b.rss || (a.rss == b.rss && a.pid < b.pid)
+        .Pid => a.pid < b.pid
+        .Name => a.name < b.name || (a.name == b.name && a.pid < b.pid)
+        .User => a.user < b.user || (a.user == b.user && a.pid < b.pid)
+        .Threads => a.threads > b.threads || (a.threads == b.threads && a.pid < b.pid)
+        .Cpu => {
+            let ca = cpu_of(rates, a.pid, false)
+            let cb = cpu_of(rates, b.pid, false)
+            ca > cb || (ca == cb && a.pid < b.pid)
+        }
+    }
+}
+
+priv fn comes_first(a: u64, b: u64, by: Map<u64, ProcSample>, sort: ProcSort, rates: Rates, reversed: bool) -> bool {
+    let pa = by.get_cloned(a) ?? return false
+    let pb = by.get_cloned(b) ?? return false
+    let lt = before(pa, pb, sort, rates)
+    if reversed { !lt && a != b } else { lt }
+}
+
+priv fn sort_ids(mut ids: Vec<u64>, by: Map<u64, ProcSample>, sort: ProcSort, rates: Rates, reversed: bool) {
+    let i = 1u64
+    while i < ids.len() {
+        let j = i
+        while j > 0 && comes_first(ids[j], ids[j - 1], by, sort, rates, reversed) {
+            let tmp = ids[j]
+            ids[j] = ids[j - 1]
+            ids[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn row_of(p: ProcSample, depth: u64, rates: Rates, per_core: bool) -> ProcRow {
+    ProcRow {
+        pid: p.pid,
+        depth,
+        name: p.name.clone(),
+        user: p.user.clone(),
+        cpu_permille: cpu_of(rates, p.pid, per_core),
+        rss: p.rss,
+        threads: p.threads,
+        state: p.state.clone(),
+        cmd: p.cmd.clone(),
+    }
+}
+
+pub fn proc_rows(procs: Vec<ProcSample>, rates: Rates, cfg: Config, filter: str) -> Vec<ProcRow> {
+    let kept: Vec<ProcSample> = []
+    for p in procs {
+        if wanted(p, cfg, filter) { kept.push(ProcSample.duplicate(p)) }
+    }
+    let by: Map<u64, ProcSample> = Map.new()
+    let kids: Map<u64, Vec<u64>> = Map.new()
+    for p in kept {
+        by.insert(p.pid, ProcSample.duplicate(p))
+        if cfg.proc_tree {
+            let parent = p.ppid
+            let list = kids.get_cloned(parent) ?? []
+            list.push(p.pid)
+            kids.insert(parent, list)
+        }
+    }
+    let roots: Vec<u64> = []
+    for p in kept {
+        if !cfg.proc_tree || p.ppid == 0 || p.ppid == p.pid || !by.contains(p.ppid) {
+            roots.push(p.pid)
+        }
+    }
+    sort_ids(mut roots, by, cfg.proc_sorting, rates, cfg.proc_reversed)
+    let out: Vec<ProcRow> = []
+    if !cfg.proc_tree {
+        for id in roots {
+            if by.get_cloned(id) is .Some(p) { out.push(row_of(p, 0, rates, cfg.proc_per_core)) }
+        }
+        return out
+    }
+    append_tree(roots, 0, by, kids, rates, cfg, mut out)
+    out
+}
+
+priv fn append_tree(ids: Vec<u64>, depth: u64, by: Map<u64, ProcSample>, kids: Map<u64, Vec<u64>>, rates: Rates, cfg: Config, mut out: Vec<ProcRow>) {
+    if depth > 32 { return }
+    for id in ids {
+        if by.get_cloned(id) is .Some(p) {
+            out.push(row_of(p, depth, rates, cfg.proc_per_core))
+            let childs = kids.get_cloned(id) ?? []
+            if childs.len() > 0 {
+                sort_ids(mut childs, by, cfg.proc_sorting, rates, cfg.proc_reversed)
+                append_tree(childs, depth + 1, by, kids, rates, cfg, mut out)
+            }
+        }
+    }
+}

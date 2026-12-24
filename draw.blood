@@ -1,0 +1,267 @@
+/// The screen is a function of `State`. It does not collect.
+namespace btop
+
+priv fn border_of(cfg: Config) -> tui.Border {
+    if cfg.force_tty || !cfg.rounded_corners { tui.Border.Single } else { tui.Border.Rounded }
+}
+
+priv fn glyph_of(cfg: Config, which: Glyph) -> Glyph {
+    let g = Glyph.resolve(which, cfg.graph_symbol)
+    if cfg.force_tty { .Tty } else { g }
+}
+
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    if v.width() < 40 || v.height() < 12 {
+        v.text("btop needs a larger terminal", foreground: p.fg)
+        return
+    }
+    v.col(width: .Fill, height: .Fill, background: p.bg) { mut v =>
+        if shows(s.cfg, "cpu") && !s.cfg.cpu_bottom { cpu_box(s, mut v) }
+        v.row(width: .Fill, height: .Fill, gap: 0) { mut v =>
+            if s.cfg.proc_left { proc_box(s, mut v); side_boxes(s, mut v) }
+            else { side_boxes(s, mut v); proc_box(s, mut v) }
+        }
+        if shows(s.cfg, "cpu") && s.cfg.cpu_bottom { cpu_box(s, mut v) }
+        status(s, mut v)
+    }
+    overlay(s, mut v)
+}
+
+priv fn side_boxes(s: State, mut v: tui.View<Msg>) {
+    v.col(width: .fill_weight(1), height: .Fill) { mut v =>
+        if s.cfg.mem_below_net {
+            if shows(s.cfg, "net") { net_box(s, mut v) }
+            if shows(s.cfg, "mem") { mem_box(s, mut v) }
+        } else {
+            if shows(s.cfg, "mem") { mem_box(s, mut v) }
+            if shows(s.cfg, "net") { net_box(s, mut v) }
+        }
+    }
+}
+
+priv fn open_frame(s: State, key: str, mut v: tui.View<Msg>) -> tui.Group {
+    let p = s.palette
+    v.open_col_keyed(key, tui.Box { width: .Fill, height: .Fill, border: border_of(s.cfg), border_color: p.border, background: p.bg, padding: .x(1) })
+}
+
+priv fn cpu_box(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let pct = percent_text(s.rates.cpu_permille)
+    let load = load_text(s.snap.cpu.load1_milli)
+    let extra = ""
+    if s.cfg.show_uptime { extra = "$extra  up ${uptime_text(s.snap.cpu.uptime_sec)}" }
+    if s.cfg.show_cpu_freq && s.snap.cpu.mhz > 0 { extra = "$extra  ${mhz_text(s.snap.cpu.mhz)}" }
+    if s.cfg.check_temp && s.snap.cpu.temp_milli_c is .Some(t) { extra = "$extra  ${temp_text(t, s.cfg.temp_scale)}" }
+    let title = "cpu  $pct  load $load$extra"
+    let g = open_frame(s, "cpu", mut v)
+    defer v.end(move g)
+    v.text(title, foreground: p.title, bold: true)
+        let glyph = glyph_of(s.cfg, s.cfg.graph_symbol_cpu)
+        for line in render(s.cpu_hist.view_of(), 24, 2, glyph) {
+            v.text(line, foreground: heat(p, s.rates.cpu_permille))
+        }
+        let shown = 0u64
+        for i in 0..s.rates.core_permille.len() {
+            if shown >= 8 { break }
+            let pm = s.rates.core_permille[i]
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text("c$i", foreground: p.dim, width: .fixed(4))
+                v.progress(permille: pm.to_u16(), foreground: heat(p, pm), width: .Fill)
+                v.text(percent_text(pm), foreground: p.fg, width: .fixed(6))
+            }
+            shown += 1
+        }
+        if s.snap.cpu.model.len() > 0 { v.text(fit(s.snap.cpu.model, 48), foreground: p.dim) }
+        for gpu in s.snap.gpus {
+            v.text("${gpu.name}  ${percent_text(gpu.busy_permille)}", foreground: p.warn)
+        }
+        if s.cfg.show_battery {
+            if s.snap.battery is .Some(b) {
+                v.text("${b.name}  ${b.percent}%  ${b.status}", foreground: p.mem)
+            }
+        }
+}
+
+priv fn mem_box(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let m = s.snap.mem
+    let used = m.used()
+    let title = "mem  ${bytes_text(used, s.cfg.base_10_sizes)} / ${bytes_text(m.total, s.cfg.base_10_sizes)}"
+    let g = open_frame(s, "mem", mut v)
+    defer v.end(move g)
+    v.text(title, foreground: p.title, bold: true)
+        meter(mut v, "used", permille(used, m.total), p.mem, percent_text(permille(used, m.total)))
+        if s.cfg.mem_graphs {
+            for line in render(s.mem_hist.view_of(), 16, 1, glyph_of(s.cfg, s.cfg.graph_symbol_mem)) {
+                v.text(line, foreground: p.mem)
+            }
+        }
+        v.text("free ${bytes_text(m.free, s.cfg.base_10_sizes)}  cache ${bytes_text(m.cached, s.cfg.base_10_sizes)}", foreground: p.dim)
+        if s.cfg.show_swap && m.swap_total > 0 {
+            let swap_used = if m.swap_total > m.swap_free { m.swap_total - m.swap_free } else { 0 }
+            meter(mut v, "swap", permille(swap_used, m.swap_total), p.swap, bytes_text(swap_used, s.cfg.base_10_sizes))
+        }
+        if s.cfg.show_disks { disks(s, mut v) }
+}
+
+priv fn disks(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let shown = 0u64
+    for d in s.snap.disks {
+        if s.cfg.only_physical && !d.physical { continue }
+        if s.cfg.disks_filter.len() > 0 && !d.mount.contains(s.cfg.disks_filter) && !d.name.contains(s.cfg.disks_filter) { continue }
+        if shown >= 4 { break }
+        let label = fit(d.mount, 16)
+        if s.cfg.io_mode {
+            let read = s.rates.disk_read.lookup(d.mount) ?? 0
+            let write = s.rates.disk_write.lookup(d.mount) ?? 0
+            v.text("$label  r ${rate_text(read, s.cfg.base_10_sizes)}  w ${rate_text(write, s.cfg.base_10_sizes)}", foreground: p.disk)
+        } else {
+            let pm = permille(d.used, d.total)
+            meter(mut v, label, pm, p.disk, bytes_text(d.free, s.cfg.base_10_sizes))
+            if s.cfg.show_io_stat {
+                let busy = s.rates.disk_busy.lookup(d.mount) ?? 0
+                v.text("io ${percent_text(busy)}", foreground: p.dim)
+            }
+        }
+        shown += 1
+    }
+}
+
+priv fn net_box(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let name = net_name(s)
+    let rx = if name.len() == 0 { 0 } else { s.rates.net_rx.lookup(name) ?? 0 }
+    let tx = if name.len() == 0 { 0 } else { s.rates.net_tx.lookup(name) ?? 0 }
+    let title = if name.len() == 0 { "net" } else { "net  $name" }
+    let g = open_frame(s, "net", mut v)
+    defer v.end(move g)
+    v.text(title, foreground: p.title, bold: true)
+        v.text("d ${rate_text(rx, s.cfg.base_10_sizes)}", foreground: p.net_down)
+        for line in render(s.rx_hist.view_of(), 16, 1, glyph_of(s.cfg, s.cfg.graph_symbol_net)) {
+            v.text(line, foreground: p.net_down)
+        }
+        v.text("u ${rate_text(tx, s.cfg.base_10_sizes)}", foreground: p.net_up)
+        for line in render(s.tx_hist.view_of(), 16, 1, glyph_of(s.cfg, s.cfg.graph_symbol_net)) {
+            v.text(line, foreground: p.net_up)
+        }
+        let names = ""
+        for n in s.snap.nets {
+            names = if names.len() == 0 { n.name.clone() } else { "$names ${n.name}" }
+        }
+        if names.len() > 0 { v.text(fit(names, 40), foreground: p.dim) }
+}
+
+priv fn proc_box(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let rows = rows_of(s)
+    let flag = if s.paused { " paused" } else { "" }
+    let filt = if s.filter.len() == 0 { "" } else { "  /${s.filter}" }
+    let title = "proc  ${rows.len()}  ${ProcSort.name(s.cfg.proc_sorting)}$flag$filt"
+    let g = open_frame(s, "proc", mut v)
+    defer v.end(move g)
+    v.text(title, foreground: p.title, bold: true)
+        let height = v.height().to_u64()
+        let window = if height > 6 { height - 6 } else { 1 }
+        let start = if s.scroll >= rows.len() { 0 } else { s.scroll }
+        let end = if start + window > rows.len() { rows.len() } else { start + window }
+        if rows.len() == 0 {
+            v.text("no processes", foreground: p.dim)
+        }
+        for i in start..end {
+            let row = rows[i]
+            let indent = if row.depth > 6 { 6 } else { row.depth }
+            let pad = ""
+            for _ in 0..indent { pad = "$pad " }
+            let mem = if s.cfg.proc_mem_bytes { bytes_text(row.rss, s.cfg.base_10_sizes) } else { percent_text(permille(row.rss, s.snap.mem.total)) }
+            let label = fit("$pad${row.name}  ${percent_text(row.cpu_permille)}  $mem  ${row.user}", 42)
+            let selected = row.pid == s.selected
+            let fg = if selected { p.selected_fg } else { heat(p, row.cpu_permille) }
+            let bg = if selected { p.selected_bg } else { tui.Color.default() }
+            v.button("pid${row.pid}", label, .Select(row.pid), width: .Fill, padding: tui.Insets.zero(), foreground: fg, background: bg)
+        }
+}
+
+priv fn meter(mut v: tui.View<Msg>, label: str, pm: u64, color: tui.Color, right: str) {
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text(fit(label, 8), foreground: color, width: .fixed(8))
+        v.progress(permille: pm.to_u16(), foreground: color, width: .Fill)
+        v.text(right, foreground: color)
+    }
+}
+
+priv fn status(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    let left = "q quit   h help   o options   / filter   k kill"
+    let right = if s.status.len() > 0 { s.status.clone() } else { s.clock.clone() }
+    v.row(width: .Fill, height: .fixed(1), background: p.bg, padding: .x(1)) { mut v =>
+        v.text(left, foreground: p.dim)
+        v.spacer(.Fill, .fixed(1))
+        v.text(right, foreground: p.fg)
+    }
+}
+
+priv fn overlay(s: State, mut v: tui.View<Msg>) {
+    if s.screen is .Main { return }
+    let p = s.palette
+    v.overlay("menu", width: .fixed(52), height: .fixed(16), background: p.bg, border: border_of(s.cfg), border_color: p.title) { mut v =>
+        if s.screen is .Help { help(s, mut v) }
+        else if s.screen is .Options { options(s, mut v) }
+        else if s.screen is .Filter { filter_box(s, mut v) }
+        else if s.screen is .Kill { kill_box(s, mut v) }
+        else if s.screen is .Detail { detail(s, mut v) }
+    }
+}
+
+priv fn help(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    v.text("btop $VERSION", foreground: p.title, bold: true)
+    v.text("up/down select    enter details    t tree", foreground: p.fg)
+    v.text("left/right sort   r reverse        p pause", foreground: p.fg)
+    v.text("n next nic        +/- interval     o options", foreground: p.fg)
+    v.text("/ filter          k signal         q quit", foreground: p.fg)
+    v.text("esc closes this", foreground: p.dim)
+}
+
+priv fn options(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    v.text("options", foreground: p.title, bold: true)
+    for i in 0..OPTION_COUNT {
+        let mark = if i == s.option_at { ">" } else { " " }
+        let fg = if i == s.option_at { p.selected_fg } else { p.fg }
+        let bg = if i == s.option_at { p.selected_bg } else { tui.Color.default() }
+        v.button("opt$i", "$mark ${option_text(s, i)}", .Option(i), width: .Fill, padding: tui.Insets.zero(), foreground: fg, background: bg)
+    }
+}
+
+priv fn filter_box(s: State, mut v: tui.View<Msg>) {
+    v.text("filter", foreground: s.palette.title, bold: true)
+    v.text(if s.draft.len() == 0 { "_" } else { s.draft.clone() }, foreground: s.palette.fg)
+    v.text("enter applies, esc cancels", foreground: s.palette.dim)
+}
+
+priv fn kill_box(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    v.text("signal ${s.selected}", foreground: p.title, bold: true)
+    for i in 0..SIG_COUNT {
+        let choice = sig_choice(i)
+        let mark = if i == s.kill_at { ">" } else { " " }
+        v.text("$mark ${choice.name}", foreground: if i == s.kill_at { p.selected_fg } else { p.fg })
+    }
+}
+
+priv fn detail(s: State, mut v: tui.View<Msg>) {
+    let p = s.palette
+    if selected_proc(s) is .Some(proc) {
+        v.text("${proc.name}", foreground: p.title, bold: true)
+        v.text("pid ${proc.pid}  ppid ${proc.ppid}  ${proc.state}", foreground: p.fg)
+        v.text("user ${proc.user}  threads ${proc.threads}", foreground: p.fg)
+        v.text("cpu ${percent_text(s.rates.proc_cpu.lookup(proc.pid) ?? 0)}", foreground: p.fg)
+        v.text("rss ${bytes_text(proc.rss, s.cfg.base_10_sizes)}", foreground: p.fg)
+        v.text(fit(proc.cmd, 48), foreground: p.dim)
+    } else {
+        v.text("no process selected", foreground: p.dim)
+    }
+    v.text("esc closes, k signals", foreground: p.dim)
+}

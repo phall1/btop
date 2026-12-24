@@ -1,0 +1,14 @@
+/// Resource monitor for Linux and macOS. `btop.main` is the program.
+Package {
+    name: "btop"
+    version: "1.0.0"
+    entry: "btop.main"
+    toolchain: "0.0.22"
+    ffi: Ffi { symbols: ["statvfs", "sysconf", "sysctl", "sysctlbyname", "proc_listallpids", "proc_pidinfo", "proc_pidpath", "getfsstat", "mach_timebase_info"] }
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

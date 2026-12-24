@@ -1,0 +1,129 @@
+/// Color roles. Builtins are original. `.theme` files use btop's `theme[name]="#rrggbb"` lines.
+namespace btop
+
+@derive(Copy)
+pub struct Palette {
+    pub bg: tui.Color
+    pub fg: tui.Color
+    pub title: tui.Color
+    pub border: tui.Color
+    pub dim: tui.Color
+    pub selected_bg: tui.Color
+    pub selected_fg: tui.Color
+    pub cpu_low: tui.Color
+    pub cpu_mid: tui.Color
+    pub cpu_high: tui.Color
+    pub mem: tui.Color
+    pub swap: tui.Color
+    pub net_down: tui.Color
+    pub net_up: tui.Color
+    pub disk: tui.Color
+    pub warn: tui.Color
+}
+
+pub fn Palette.default() -> Palette {
+    Palette {
+        bg: tui.Color.hex(0x101418),
+        fg: tui.Color.hex(0xd7dde4),
+        title: tui.Color.hex(0x8fd0ff),
+        border: tui.Color.hex(0x3d4c5c),
+        dim: tui.Color.hex(0x7d8b99),
+        selected_bg: tui.Color.hex(0x1d4e89),
+        selected_fg: tui.Color.hex(0xf4f7fb),
+        cpu_low: tui.Color.hex(0x3ddc84),
+        cpu_mid: tui.Color.hex(0xe6c15a),
+        cpu_high: tui.Color.hex(0xef6b6b),
+        mem: tui.Color.hex(0x6cb6ff),
+        swap: tui.Color.hex(0xc792ea),
+        net_down: tui.Color.hex(0x5ad1c4),
+        net_up: tui.Color.hex(0xf0a35e),
+        disk: tui.Color.hex(0x9ece6a),
+        warn: tui.Color.hex(0xe6c15a),
+    }
+}
+
+pub fn Palette.tty() -> Palette {
+    Palette {
+        bg: tui.Color.default(),
+        fg: tui.Color.ansi(7),
+        title: tui.Color.ansi(6),
+        border: tui.Color.ansi(8),
+        dim: tui.Color.ansi(8),
+        selected_bg: tui.Color.ansi(4),
+        selected_fg: tui.Color.ansi(15),
+        cpu_low: tui.Color.ansi(2),
+        cpu_mid: tui.Color.ansi(3),
+        cpu_high: tui.Color.ansi(1),
+        mem: tui.Color.ansi(4),
+        swap: tui.Color.ansi(5),
+        net_down: tui.Color.ansi(6),
+        net_up: tui.Color.ansi(3),
+        disk: tui.Color.ansi(2),
+        warn: tui.Color.ansi(3),
+    }
+}
+
+pub fn heat(p: Palette, pm: u64) -> tui.Color {
+    if pm >= 850 { p.cpu_high } else if pm >= 500 { p.cpu_mid } else { p.cpu_low }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+pub fn parse_hex(s: str) -> Option<tui.Color> {
+    let t = s.trim()
+    let body = if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() }
+    if body.len() != 6 { return .None }
+    let n = 0u32
+    for i in 0..6 {
+        if hex_nibble(body.byte(i)) is .Some(d) { n = (n << 4) | d } else { return .None }
+    }
+    .Some(tui.Color.hex(n))
+}
+
+pub fn apply_theme_line(mut p: Palette, key: str, value: str) {
+    if parse_hex(value) is .None { return }
+    let color = parse_hex(value) ?? tui.Color.default()
+    if key == "main_bg" { p.bg = color }
+    else if key == "main_fg" { p.fg = color }
+    else if key == "title" { p.title = color }
+    else if key == "inactive_fg" || key == "div_line" { p.border = color }
+    else if key == "selected_bg" { p.selected_bg = color }
+    else if key == "selected_fg" { p.selected_fg = color }
+    else if key == "cpu_start" || key == "cpu_mid" { p.cpu_low = color }
+    else if key == "cpu_mid" { p.cpu_mid = color }
+    else if key == "cpu_end" { p.cpu_high = color }
+    else if key == "mem_start" || key == "used_start" { p.mem = color }
+    else if key == "swap_start" || key == "cached_start" { p.swap = color }
+    else if key == "download_start" { p.net_down = color }
+    else if key == "upload_start" { p.net_up = color }
+    else if key == "disk_start" || key == "free_start" { p.disk = color }
+    else if key == "process_start" { p.warn = color }
+}
+
+pub fn parse_theme(text: str, mut p: Palette) {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("theme[") { continue }
+        let end = t.find("]") catch { NotFound {} => continue }
+        if end < 6 { continue }
+        let key = t[6..end]
+        let eq = t.find("=") catch { NotFound {} => continue }
+        apply_theme_line(mut p, key, t[eq + 1..t.len()])
+    }
+}
+
+pub fn palette_for(cfg: Config, theme_text: str) -> Palette {
+    if cfg.force_tty || cfg.color_theme == "TTY" {
+        return Palette.tty()
+    }
+    let p = Palette.default()
+    if theme_text.len() > 0 { parse_theme(theme_text, mut p) }
+    if !cfg.theme_background { p.bg = tui.Color.default() }
+    if !cfg.truecolor { return Palette.tty() }
+    p
+}

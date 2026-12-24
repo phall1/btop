@@ -1,0 +1,317 @@
+/// Pure parsers for `/proc`, `pmset`, passwd and the btop config line. No I/O.
+namespace btop
+
+pub fn fields(line: str) -> Vec<str> {
+    let flat = line.replace("\t", " ")
+    let parts = flat.split(" ")
+    let out: Vec<str> = []
+    for part in parts {
+        if part.len() > 0 { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn field_u64(f: Vec<str>, i: u64) -> u64 {
+    if i >= f.len() { return 0 }
+    std.num.parse_u64(f[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+pub fn le_u32(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+
+pub fn cstr_at(b: [u8], at: u64, max: u64) -> str {
+    if at >= b.len { return "" }
+    let end = at
+    let limit = if at + max < b.len { at + max } else { b.len }
+    while end < limit && b[end] != 0 { end += 1 }
+    std.bytes.to_str(b[at..end]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn times_of(f: Vec<str>, at: u64) -> CpuTimes {
+    CpuTimes {
+        user: field_u64(f, at),
+        nice: field_u64(f, at + 1),
+        system: field_u64(f, at + 2),
+        idle: field_u64(f, at + 3),
+        iowait: field_u64(f, at + 4),
+        irq: field_u64(f, at + 5),
+        softirq: field_u64(f, at + 6),
+        steal: field_u64(f, at + 7),
+    }
+}
+
+/// `/proc/stat` cpu lines. The aggregate is `cpu`, then `cpu0`...
+pub fn parse_proc_stat(text: str) -> CpuSample {
+    let cpu = CpuSample.empty()
+    for line in text.lines() {
+        let f = fields(line)
+        if f.len() < 5 { continue }
+        if !f[0].starts_with("cpu") { continue }
+        let times = times_of(f, 1)
+        if f[0] == "cpu" {
+            cpu.total = times
+        } else {
+            cpu.cores.push(times)
+        }
+    }
+    cpu
+}
+
+/// Fixed-point load like `0.15` as milli. `1` is 1000. Garbage is 0.
+pub fn parse_milli(s: str) -> u64 {
+    let neg = s.starts_with("-")
+    if neg { return 0 }
+    let dot = s.find(".") catch { NotFound {} => {
+        let whole = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        return std.u64.saturating_mul(whole, 1000)
+    } }
+    let whole = if dot == 0 { 0 } else { std.num.parse_u64(s[0..dot]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+    let frac_src = s[dot + 1..s.len()]
+    let frac = 0u64
+    let digits = 0u64
+    let i = 0u64
+    while i < frac_src.len() && digits < 3 {
+        let b = frac_src.byte(i)
+        if b < '0' || b > '9' { break }
+        frac = frac * 10 + (b - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    while digits < 3 {
+        frac = frac * 10
+        digits += 1
+    }
+    std.u64.saturating_add(std.u64.saturating_mul(whole, 1000), frac)
+}
+
+pub fn parse_loadavg(text: str) -> (u64, u64, u64) {
+    let f = fields(text)
+    (parse_milli(if f.len() > 0 { f[0] } else { "" }), parse_milli(if f.len() > 1 { f[1] } else { "" }), parse_milli(if f.len() > 2 { f[2] } else { "" }))
+}
+
+pub fn parse_uptime(text: str) -> u64 {
+    let f = fields(text)
+    if f.len() == 0 { return 0 }
+    parse_milli(f[0]) / 1000
+}
+
+priv fn kb_line(line: str) -> Option<(str, u64)> {
+    let colon = line.find(":") catch { NotFound {} => return .None }
+    let key = line[0..colon].trim()
+    let rest = fields(line[colon + 1..line.len()].clone())
+    if rest.len() == 0 { return .None }
+    let kb = std.num.parse_u64(rest[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((key.clone(), std.u64.saturating_mul(kb, 1024)))
+}
+
+pub fn parse_meminfo(text: str) -> MemSample {
+    let m = MemSample.zero()
+    let cached = 0u64
+    let sreclaim = 0u64
+    for line in text.lines() {
+        if kb_line(line) is .Some(pair) {
+            let key = pair.0
+            let bytes = pair.1
+            if key == "MemTotal" { m.total = bytes }
+            else if key == "MemAvailable" { m.available = bytes }
+            else if key == "MemFree" { m.free = bytes }
+            else if key == "Buffers" { m.buffers = bytes }
+            else if key == "Cached" { cached = bytes }
+            else if key == "SReclaimable" { sreclaim = bytes }
+            else if key == "SwapTotal" { m.swap_total = bytes }
+            else if key == "SwapFree" { m.swap_free = bytes }
+        }
+    }
+    m.cached = std.u64.saturating_add(cached, sreclaim)
+    if m.available == 0 {
+        m.available = std.u64.saturating_add(m.free, m.cached)
+        if m.available > m.total { m.available = m.total }
+    }
+    m
+}
+
+pub fn parse_netdev(text: str) -> Vec<NetSample> {
+    let out: Vec<NetSample> = []
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        if n <= 2 { continue }
+        let colon = line.find(":") catch { NotFound {} => continue }
+        let name = line[0..colon].trim()
+        if name.len() == 0 { continue }
+        let f = fields(line[colon + 1..line.len()].clone())
+        if f.len() < 9 { continue }
+        out.push(NetSample { name: name.clone(), rx: field_u64(f, 0), tx: field_u64(f, 8) })
+    }
+    out
+}
+
+pub struct DiskIo {
+    pub name: str
+    pub read_bytes: u64
+    pub write_bytes: u64
+    pub io_ms: u64
+}
+
+pub fn parse_diskstats(text: str) -> Vec<DiskIo> {
+    let out: Vec<DiskIo> = []
+    for line in text.lines() {
+        let f = fields(line)
+        if f.len() < 13 { continue }
+        let name = f[2].clone()
+        if name.starts_with("loop") || name.starts_with("ram") { continue }
+        out.push(DiskIo {
+            name,
+            read_bytes: std.u64.saturating_mul(field_u64(f, 5), 512),
+            write_bytes: std.u64.saturating_mul(field_u64(f, 9), 512),
+            io_ms: field_u64(f, 12),
+        })
+    }
+    out
+}
+
+pub struct Mount {
+    pub dev: str
+    pub mount: str
+    pub fstype: str
+}
+
+pub fn unescape_mount(s: str) -> str {
+    s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", " ").replace("\\134", "\\")
+}
+
+pub fn parse_mounts(text: str) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    for line in text.lines() {
+        let f = fields(line)
+        if f.len() < 3 { continue }
+        out.push(Mount { dev: unescape_mount(f[0]), mount: unescape_mount(f[1]), fstype: f[2].clone() })
+    }
+    out
+}
+
+pub fn virtual_fs(fstype: str) -> bool {
+    fstype == "proc" || fstype == "sysfs" || fstype == "devtmpfs" || fstype == "devpts" || fstype == "tmpfs"
+        || fstype == "cgroup" || fstype == "cgroup2" || fstype == "overlay" || fstype == "squashfs"
+        || fstype == "securityfs" || fstype == "bpf" || fstype == "tracefs" || fstype == "debugfs"
+        || fstype == "ramfs" || fstype == "nsfs" || fstype == "pstore" || fstype == "autofs"
+        || fstype == "mqueue" || fstype == "hugetlbfs" || fstype == "fusectl" || fstype == "configfs"
+}
+
+pub fn parse_passwd(text: str) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for line in text.lines() {
+        if line.starts_with("#") || line.len() == 0 { continue }
+        let parts = line.split(":")
+        if parts.len() < 3 { continue }
+        let uid = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if !out.contains(uid) { out.insert(uid, parts[0].clone()) }
+    }
+    out
+}
+
+/// `dscl . -list /Users UniqueID` lines: `name uid`.
+pub fn parse_dscl(text: str) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for line in text.lines() {
+        let f = fields(line)
+        if f.len() < 2 { continue }
+        let uid = std.num.parse_u64(f[f.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if !out.contains(uid) { out.insert(uid, f[0].clone()) }
+    }
+    out
+}
+
+/// `pmset -g batt`: `InternalBattery-0  87%; discharging; ...`
+pub fn parse_pmset(text: str) -> Option<BatterySample> {
+    for line in text.lines() {
+        let pct = line.find("%") catch { NotFound {} => continue }
+        let start = pct
+        while start > 0 && line.byte(start - 1) >= '0' && line.byte(start - 1) <= '9' { start -= 1 }
+        if start == pct { continue }
+        let percent = std.num.parse_u64(line[start..pct]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let status = if line.contains("charging") && !line.contains("discharging") {
+            "charging"
+        } else if line.contains("discharging") {
+            "discharging"
+        } else if line.contains("charged") {
+            "full"
+        } else {
+            "unknown"
+        }
+        return .Some(BatterySample { name: "Battery", percent, status, watts_milli: .None })
+    }
+    .None
+}
+
+pub struct ProcStat {
+    pub pid: u64
+    pub name: str
+    pub state: str
+    pub ppid: u64
+    pub utime: u64
+    pub stime: u64
+    pub threads: u64
+    pub rss_pages: u64
+}
+
+/// `/proc/<pid>/stat`. `comm` may contain spaces and parentheses; the last `)` ends it.
+pub fn parse_proc_pid_stat(text: str) -> Option<ProcStat> {
+    let open = text.find("(") catch { NotFound {} => return .None }
+    let close = open
+    let i = text.len()
+    while i > open {
+        i -= 1
+        if text.byte(i) == ')' { close = i; break }
+    }
+    if close <= open { return .None }
+    let pid = std.num.parse_u64(text[0..open].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let name = text[open + 1..close].clone()
+    let rest = fields(text[close + 1..text.len()].clone())
+    if rest.len() < 22 { return .None }
+    .Some(ProcStat {
+        pid,
+        name,
+        state: rest[0].clone(),
+        ppid: field_u64(rest, 1),
+        utime: field_u64(rest, 11),
+        stime: field_u64(rest, 12),
+        threads: field_u64(rest, 17),
+        rss_pages: field_u64(rest, 21),
+    })
+}
+
+pub fn cmdline_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes {
+        if b == 0 { out.push_byte(' ') } else { out.push_byte(b) }
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => "" }
+    text.trim().clone()
+}
+
+pub fn cpuinfo_model(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("model name") {
+            let colon = line.find(":") catch { NotFound {} => continue }
+            return line[colon + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn cpuinfo_mhz(text: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with("cpu MHz") {
+            let colon = line.find(":") catch { NotFound {} => continue }
+            return parse_milli(line[colon + 1..line.len()].trim()) / 1000
+        }
+    }
+    0
+}

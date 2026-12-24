@@ -1,0 +1,117 @@
+/// Keys and mouse that did not hit a widget. Widget clicks arrive as `Msg`.
+namespace btop
+
+pub fn on_msg(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Quit => .Quit
+        .Select { pid } => { s.selected = pid; s.screen = .Main; .Redraw }
+        .Option { at } => { s.option_at = at; toggle_option(mut s, at); .Redraw }
+    }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    if ev is terminal.Event.Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        on_key(mut s, code, mods)
+    } else if ev is terminal.Event.Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { move_selection(mut s, -3); .Redraw }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { move_selection(mut s, 3); .Redraw }
+        else { .None }
+    } else if ev is terminal.Event.Resize { .. } {
+        .Redraw
+    } else {
+        .None
+    }
+}
+
+priv fn ctrl(mods: u8) -> bool { (mods & terminal.MOD_CTRL) != 0 }
+
+priv fn on_key(mut s: State, code: u32, mods: u8) -> tui.Action {
+    if code == 3 || (ctrl(mods) && (code == 99 || code == 67)) { return .Quit }
+    if s.screen is .Filter { return filter_key(mut s, code) }
+    if s.screen is .Help { return if code == 'q' { .Quit } else { s.screen = .Main; .Redraw } }
+    if s.screen is .Options { return option_key(mut s, code) }
+    if s.screen is .Kill { return kill_key(mut s, code) }
+    if s.screen is .Detail && code == 27 { s.screen = .Main; return .Redraw }
+    if code == 'q' { return .Quit }
+    if code == 'h' || code == '?' { s.screen = .Help; return .Redraw }
+    if code == 'o' { s.screen = .Options; return .Redraw }
+    if code == '/' { s.screen = .Filter; s.draft = s.filter.clone(); return .Redraw }
+    if code == 't' { s.cfg.proc_tree = !s.cfg.proc_tree; s.save = true; return .Redraw }
+    if code == 'r' && !s.cfg.vim_keys { s.cfg.proc_reversed = !s.cfg.proc_reversed; s.save = true; return .Redraw }
+    if code == 'p' { return toggle_pause(mut s) }
+    if code == 'k' { s.screen = .Kill; s.kill_at = 0; return .Redraw }
+    if code == 'n' { if s.snap.nets.len() > 0 { s.net_at = (s.net_at + 1) % s.snap.nets.len() }; return .Redraw }
+    if code == '+' || code == '=' { s.cfg.update_ms = update_wait_ms(s.cfg) + 250; s.save = true; return .Redraw }
+    if code == '-' { s.cfg.update_ms = if update_wait_ms(s.cfg) > 350 { update_wait_ms(s.cfg) - 250 } else { 100 }; s.save = true; return .Redraw }
+    if code == terminal.KEY_UP || (s.cfg.vim_keys && code == 'k') { move_selection(mut s, -1); return .Redraw }
+    if code == terminal.KEY_DOWN || (s.cfg.vim_keys && code == 'j') { move_selection(mut s, 1); return .Redraw }
+    if code == terminal.KEY_PAGE_UP { move_selection(mut s, -10); return .Redraw }
+    if code == terminal.KEY_PAGE_DOWN { move_selection(mut s, 10); return .Redraw }
+    if code == terminal.KEY_LEFT { s.cfg.proc_sorting = ProcSort.next(s.cfg.proc_sorting); s.save = true; return .Redraw }
+    if code == terminal.KEY_RIGHT { s.cfg.proc_sorting = ProcSort.next(s.cfg.proc_sorting); s.save = true; return .Redraw }
+    if code == terminal.KEY_ENTER { s.screen = .Detail; return .Redraw }
+    if code == 27 { s.screen = .Main; return .Redraw }
+    .None
+}
+
+priv fn toggle_pause(mut s: State) -> tui.Action {
+    if s.paused {
+        s.paused = false
+        s.frozen = []
+        s.status = ""
+    } else {
+        s.paused = true
+        s.frozen = []
+        for p in s.snap.procs { s.frozen.push(ProcSample.duplicate(p)) }
+        s.status = "paused"
+    }
+    .Redraw
+}
+
+priv fn filter_key(mut s: State, code: u32) -> tui.Action {
+    if code == 27 { s.screen = .Main; s.draft = ""; return .Redraw }
+    if code == terminal.KEY_ENTER { s.filter = s.draft.clone(); s.screen = .Main; s.scroll = 0; return .Redraw }
+    if code == terminal.KEY_BACKSPACE {
+        if s.draft.len() > 0 {
+            let end = s.draft.floor_char_boundary(s.draft.len() - 1)
+            s.draft = s.draft[0..end].clone()
+        }
+        return .Redraw
+    }
+    if code >= 32 && code < 127 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(s.draft)
+        buf.push_byte(code.to_u8())
+        s.draft = buf.to_str() catch { std.Malformed { .. } => s.draft.clone() }
+    }
+    .Redraw
+}
+
+priv fn option_key(mut s: State, code: u32) -> tui.Action {
+    if code == 'q' { return .Quit }
+    if code == 27 || code == terminal.KEY_ESCAPE || code == 'o' { s.screen = .Main; return .Redraw }
+    if code == terminal.KEY_UP || code == 'k' { if s.option_at > 0 { s.option_at -= 1 }; return .Redraw }
+    if code == terminal.KEY_DOWN || code == 'j' { if s.option_at + 1 < OPTION_COUNT { s.option_at += 1 }; return .Redraw }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == ' ' {
+        toggle_option(mut s, s.option_at)
+        return .Redraw
+    }
+    .None
+}
+
+priv fn kill_key(mut s: State, code: u32) -> tui.Action {
+    if code == 27 || code == 'q' { s.screen = .Main; return .Redraw }
+    if code == terminal.KEY_UP { if s.kill_at > 0 { s.kill_at -= 1 }; return .Redraw }
+    if code == terminal.KEY_DOWN { if s.kill_at + 1 < SIG_COUNT { s.kill_at += 1 }; return .Redraw }
+    if code == terminal.KEY_ENTER {
+        if s.selected != 0 {
+            let choice = sig_choice(s.kill_at)
+            s.pending = .Some(PendingSig { pid: s.selected, sig: choice.sig })
+            s.status = "signal ${choice.name} -> ${s.selected}"
+        }
+        s.screen = .Main
+        return .Redraw
+    }
+    .None
+}

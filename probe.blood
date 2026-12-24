@@ -1,0 +1,36 @@
+/// The one door to the machine. Tests provide `Probe.Empty` and never touch the host.
+namespace btop
+
+@derive(Eq, Show)
+pub enum ProbeError {
+    Io { path: str }
+    Parse { path: str }
+}
+
+pub service Probe {
+    fn collect() -> Snapshot fails { ProbeError }
+    fn signal(pid: u64, sig: i32) fails { ProbeError }
+}
+
+pub layer Probe.Empty: Probe {
+    fn collect() -> Snapshot fails { ProbeError } { Snapshot.empty() }
+    fn signal(pid: u64, sig: i32) fails { ProbeError } {
+        if pid == 0 && sig == 0 { fail .Io { path: "signal" } }
+    }
+}
+
+pub layer Probe.Linux: Probe needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.mem.Arena, VfsSys } {
+    fn collect() -> Snapshot fails { ProbeError } { linux_collect()? }
+    fn signal(pid: u64, sig: i32) fails { ProbeError } { send_signal(pid, sig)? }
+}
+
+pub layer Probe.Mac: Probe needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Clock, std.mem.Arena, DarwinHost } {
+    fn collect() -> Snapshot fails { ProbeError } { darwin_collect()? }
+    fn signal(pid: u64, sig: i32) fails { ProbeError } { send_signal(pid, sig)? }
+}
+
+pub fn send_signal(pid: u64, sig: i32) needs { std.sys.Process } fails { ProbeError } {
+    std.sys.Process.kill(pid, sig) catch { std.os.Errno { .. } => fail .Io { path: "signal $pid" } }
+}
+
+pub fn probe_io(path: str) -> ProbeError { .Io { path: path.clone() } }

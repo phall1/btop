@@ -1,0 +1,132 @@
+/// Wires the probe, the config file and the terminal loop.
+namespace btop
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(v) && v.len() > 0 { return "$v/btop" }
+    if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0 { return "$h/.config/btop" }
+    ".config/btop"
+}
+
+pub fn load_from(path: str) -> Loaded needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Loaded { cfg: Config.default(), kept: [] } }
+    parse_config(text)
+}
+
+pub fn save_to(path: str, cfg: Config, kept: Vec<str>) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound {} => "" }
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () } }
+    std.sys.write_text(path, write_config(cfg, kept)) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn theme_text(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.color_theme == "Default" || cfg.color_theme == "TTY" || cfg.color_theme.len() == 0 { return "" }
+    let dir = config_dir()
+    let path = "$dir/themes/${cfg.color_theme}"
+    let named = if path.ends_with(".theme") { path } else { "$path.theme" }
+    std.sys.Fs.read_text(named) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+pub fn run_ui(opts: RunOpts) -> u8 needs { Probe, std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let path = if opts.config.len() > 0 { opts.config.clone() } else { "${config_dir()}/btop.conf" }
+    let loaded = load_from(path)
+    let cfg = loaded.cfg
+    if opts.low_color { cfg.truecolor = false }
+    if opts.tty { cfg.force_tty = true }
+    if opts.no_tty { cfg.force_tty = false }
+    if opts.update_ms is .Some(ms) { cfg.update_ms = ms }
+    if opts.filter.len() > 0 { }
+    if opts.preset is .Some(id) { apply_preset(mut cfg, id) }
+    let palette = palette_for(cfg, theme_text(cfg))
+    let state = State.new(move cfg, move loaded.kept, move palette)
+    state.filter = opts.filter.clone()
+    state.debug = opts.debug
+    let code = drive(mut state, path)
+    if code == 0 { 0 } else { 1 }
+}
+
+priv fn drive(mut state: State, path: str) -> i32 needs { Probe, std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let config = tui.RunConfig { title: "btop", mouse: true, kitty: true, probes: !state.cfg.force_tty }
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 1
+    }
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 { rt.resize(ws.ws_col, ws.ws_row) }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let quit = false
+    let status = 0i32
+    while !quit && h.is_tty() {
+        let now = h.now()
+        refresh(mut state, now)
+        if state.pending is .Some(sig) {
+            Probe.signal(sig.pid, sig.sig) catch { ProbeError.Io { .. } | ProbeError.Parse { .. } => { state.status = "signal failed" } }
+            state.pending = .None
+        }
+        if state.save {
+            save_to(path, state.cfg, state.kept)
+            state.save = false
+        }
+        let _ = rt.render(now, { mut v => draw(state, mut v) })
+        if !rt.flush(mut h) {
+            status = 1
+            break
+        }
+        let deadline = now + update_wait_ms(state.cfg) * 1_000_000
+        events.clear()
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, deadline, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        rt.step_bytes(b"", h.now(), mut events)
+        for ev in events {
+            if ev is terminal.Event.Resize { cols, rows, .. } { rt.resize(cols.to_u16(), rows.to_u16()) }
+            let acted = false
+            if state.screen is .Filter {
+                if on_event(mut state, ev) is .Quit { quit = true }
+                acted = true
+            }
+            if !acted && rt.route_event(ev) is .Some(ix) {
+                if rt.msg_at(ix) is .Some(msg) {
+                    if on_msg(mut state, msg) is .Quit { quit = true }
+                }
+                acted = true
+            }
+            if !acted && on_event(mut state, ev) is .Quit { quit = true }
+        }
+    }
+    if state.save { save_to(path, state.cfg, state.kept) }
+    let hc = terminal.Host.close(move h)
+    if hc != 0 { hc } else { status }
+}
+
+priv fn launch(opts: RunOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.mem.Arena } {
+    match std.os.target() {
+        .Linux => provide { Probe.Linux } { run_ui(opts) }
+        .MacOs => provide { Probe.Mac } { run_ui(opts) }
+        .Windows | .Wasm => {
+            std.sys.Stdio.eprintln("btop supports Linux and macOS")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.mem.Arena, VfsSys, DarwinHost } {
+        let cli = parse_args(std.os.args())
+        match cli {
+            .Help => { std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => () }; 0 }
+            .Version => { std.sys.Stdio.write_out(version_text()) catch { std.sys.IoError { .. } => () }; 0 }
+            .DefaultConfig => { std.sys.Stdio.write_out(write_config(Config.default(), [])) catch { std.sys.IoError { .. } => () }; 0 }
+            .Bad { message } => { std.sys.Stdio.eprintln(message); 1 }
+            .Run { opts } => launch(opts)
+        }
+    }
+}

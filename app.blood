@@ -1,0 +1,259 @@
+/// App state. Drawing reads it. Refresh and keys write it. Collection stays in `Probe`.
+namespace btop
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Main, Help, Options, Filter, Kill, Detail }
+
+@derive(Copy, Eq, Show)
+pub struct PendingSig { pub pid: u64, pub sig: i32 }
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Select { pid: u64 }
+    Option { at: u64 }
+    Quit
+}
+
+pub const OPTION_COUNT: u64 = 18
+
+pub struct State {
+    pub cfg: Config
+    pub kept: Vec<str>
+    pub palette: Palette
+    pub snap: Snapshot
+    pub rates: Rates
+    pub prev: Counters
+    pub cpu_hist: Vec<u64>
+    pub mem_hist: Vec<u64>
+    pub rx_hist: Vec<u64>
+    pub tx_hist: Vec<u64>
+    pub rx_peak: u64
+    pub tx_peak: u64
+    pub snap_ns: u64
+    pub screen: Screen
+    pub selected: u64
+    pub scroll: u64
+    pub filter: str
+    pub draft: str
+    pub paused: bool
+    pub frozen: Vec<ProcSample>
+    pub option_at: u64
+    pub kill_at: u64
+    pub net_at: u64
+    pub status: str
+    pub clock: str
+    pub save: bool
+    pub pending: Option<PendingSig>
+    pub debug: bool
+}
+
+pub fn State.new(move cfg: Config, move kept: Vec<str>, move palette: Palette) -> State {
+    State {
+        cfg, kept, palette,
+        snap: Snapshot.empty(),
+        rates: Rates.empty(),
+        prev: Counters.empty(),
+        cpu_hist: [],
+        mem_hist: [],
+        rx_hist: [],
+        tx_hist: [],
+        rx_peak: 10 * 1024,
+        tx_peak: 10 * 1024,
+        snap_ns: 0,
+        screen: .Main,
+        selected: 0,
+        scroll: 0,
+        filter: "",
+        draft: "",
+        paused: false,
+        frozen: [],
+        option_at: 0,
+        kill_at: 0,
+        net_at: 0,
+        status: "",
+        clock: "",
+        save: false,
+        pending: .None,
+        debug: false,
+    }
+}
+
+pub fn procs_of(s: State) -> Vec<ProcSample> {
+    let out: Vec<ProcSample> = []
+    if s.paused {
+        for p in s.frozen { out.push(ProcSample.duplicate(p)) }
+    } else {
+        for p in s.snap.procs { out.push(ProcSample.duplicate(p)) }
+    }
+    out
+}
+
+pub fn rows_of(s: State) -> Vec<ProcRow> {
+    proc_rows(procs_of(s), s.rates, s.cfg, s.filter)
+}
+
+pub fn selected_proc(s: State) -> Option<ProcSample> {
+    for p in procs_of(s) {
+        if p.pid == s.selected { return .Some(ProcSample.duplicate(p)) }
+    }
+    .None
+}
+
+pub fn net_name(s: State) -> str {
+    if s.snap.nets.len() == 0 { return "" }
+    let at = s.net_at % s.snap.nets.len()
+    s.snap.nets[at].name.clone()
+}
+
+pub fn option_text(s: State, at: u64) -> str {
+    let c = s.cfg
+    if at == 0 { "update ${c.update_ms} ms" }
+    else if at == 1 { "sort ${ProcSort.name(c.proc_sorting)}" }
+    else if at == 2 { "reversed ${c.proc_reversed}" }
+    else if at == 3 { "tree ${c.proc_tree}" }
+    else if at == 4 { "memory bytes ${c.proc_mem_bytes}" }
+    else if at == 5 { "per-core ${c.proc_per_core}" }
+    else if at == 6 { "hide kernel ${c.proc_filter_kernel}" }
+    else if at == 7 { "disks ${c.show_disks}" }
+    else if at == 8 { "swap ${c.show_swap}" }
+    else if at == 9 { "io mode ${c.io_mode}" }
+    else if at == 10 { "net autoscale ${c.net_auto}" }
+    else if at == 11 { "rounded ${c.rounded_corners}" }
+    else if at == 12 { "vim keys ${c.vim_keys}" }
+    else if at == 13 { "graph ${Glyph.name(c.graph_symbol)}" }
+    else if at == 14 { "temp ${TempScale.name(c.temp_scale)}" }
+    else if at == 15 { "proc left ${c.proc_left}" }
+    else if at == 16 { "cpu bottom ${c.cpu_bottom}" }
+    else { "battery ${c.show_battery}" }
+}
+
+pub fn toggle_option(mut s: State, at: u64) {
+    if at == 0 {
+        s.cfg.update_ms = if s.cfg.update_ms < 500 { 500 } else if s.cfg.update_ms < 1000 { 1000 } else if s.cfg.update_ms < 2000 { 2000 } else if s.cfg.update_ms < 5000 { 5000 } else { 250 }
+    } else if at == 1 {
+        s.cfg.proc_sorting = ProcSort.next(s.cfg.proc_sorting)
+    } else if at == 2 {
+        s.cfg.proc_reversed = !s.cfg.proc_reversed
+    } else if at == 3 {
+        s.cfg.proc_tree = !s.cfg.proc_tree
+    } else if at == 4 {
+        s.cfg.proc_mem_bytes = !s.cfg.proc_mem_bytes
+    } else if at == 5 {
+        s.cfg.proc_per_core = !s.cfg.proc_per_core
+    } else if at == 6 {
+        s.cfg.proc_filter_kernel = !s.cfg.proc_filter_kernel
+    } else if at == 7 {
+        s.cfg.show_disks = !s.cfg.show_disks
+    } else if at == 8 {
+        s.cfg.show_swap = !s.cfg.show_swap
+    } else if at == 9 {
+        s.cfg.io_mode = !s.cfg.io_mode
+    } else if at == 10 {
+        s.cfg.net_auto = !s.cfg.net_auto
+    } else if at == 11 {
+        s.cfg.rounded_corners = !s.cfg.rounded_corners
+    } else if at == 12 {
+        s.cfg.vim_keys = !s.cfg.vim_keys
+    } else if at == 13 {
+        s.cfg.graph_symbol = match s.cfg.graph_symbol {
+            .Braille => .Block
+            .Block => .Tty
+            .Tty | .Default => .Braille
+        }
+    } else if at == 14 {
+        s.cfg.temp_scale = match s.cfg.temp_scale {
+            .Celsius => .Fahrenheit
+            .Fahrenheit => .Kelvin
+            .Kelvin => .Rankine
+            .Rankine => .Celsius
+        }
+    } else if at == 15 {
+        s.cfg.proc_left = !s.cfg.proc_left
+    } else if at == 16 {
+        s.cfg.cpu_bottom = !s.cfg.cpu_bottom
+    } else if at == 17 {
+        s.cfg.show_battery = !s.cfg.show_battery
+    }
+    s.save = true
+}
+
+pub fn refresh(mut s: State, now_ns: u64) needs { Probe, std.sys.Clock } {
+    let wait = update_wait_ms(s.cfg) * 1_000_000
+    if s.snap_ns != 0 && now_ns >= s.snap_ns && now_ns - s.snap_ns < wait { return }
+    let snap = Probe.collect() catch { ProbeError.Io { .. } | ProbeError.Parse { .. } => { s.status = "collect failed"; return } }
+    let elapsed = if s.snap_ns == 0 || now_ns < s.snap_ns { wait } else { now_ns - s.snap_ns }
+    if s.snap_ns != 0 { s.rates = rates_between(s.prev, snap, elapsed) }
+    s.prev = counters_of(snap)
+    if !s.paused { s.frozen = [] }
+    push_sample(mut s.cpu_hist, s.rates.cpu_permille, 512)
+    let used = if snap.mem.total == 0 { 0 } else { permille(snap.mem.used(), snap.mem.total) }
+    push_sample(mut s.mem_hist, used, 512)
+    let name = if snap.nets.len() == 0 { "" } else { snap.nets[s.net_at % snap.nets.len()].name.clone() }
+    let rx = if name.len() == 0 { 0 } else { s.rates.net_rx.lookup(name) ?? 0 }
+    let tx = if name.len() == 0 { 0 } else { s.rates.net_tx.lookup(name) ?? 0 }
+    if rx > s.rx_peak { s.rx_peak = rx }
+    if tx > s.tx_peak { s.tx_peak = tx }
+    let rx_cap = if s.cfg.net_auto { s.rx_peak } else { net_cap(s.cfg) }
+    let tx_cap = if s.cfg.net_auto { s.tx_peak } else { net_cap(s.cfg) }
+    push_sample(mut s.rx_hist, permille(rx, rx_cap), 512)
+    push_sample(mut s.tx_hist, permille(tx, tx_cap), 512)
+    s.snap = snap
+    s.snap_ns = now_ns
+    let offset = std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => 0 }
+    let local = std.sys.Clock.wall().ns / 1_000_000_000 + offset
+    s.clock = clock_text(s.cfg.clock_format, local, s.snap.hostname, s.snap.username, s.snap.cpu.uptime_sec)
+    if s.debug { s.status = "sample ${elapsed / 1_000_000} ms" }
+    keep_selection(mut s)
+}
+
+priv fn net_cap(cfg: Config) -> u64 {
+    let mib = if cfg.net_download == 0 { 1 } else { cfg.net_download }
+    mib * 1024 * 1024 / 8
+}
+
+priv fn keep_selection(mut s: State) {
+    let rows = rows_of(s)
+    if rows.len() == 0 {
+        s.selected = 0
+        s.scroll = 0
+        return
+    }
+    let found = false
+    for row in rows {
+        if row.pid == s.selected { found = true }
+    }
+    if !found { s.selected = rows[0].pid }
+}
+
+pub fn move_selection(mut s: State, delta: i64) {
+    let rows = rows_of(s)
+    if rows.len() == 0 { return }
+    let at = 0u64
+    for i in 0..rows.len() {
+        if rows[i].pid == s.selected { at = i }
+    }
+    let next = if delta < 0 {
+        let step = (0 - delta).to_u64()
+        if at > step { at - step } else { 0 }
+    } else if at + delta.to_u64() >= rows.len() {
+        rows.len() - 1
+    } else {
+        at + delta.to_u64()
+    }
+    s.selected = rows[next].pid
+    if next < s.scroll { s.scroll = next }
+    if next > s.scroll + 8 { s.scroll = next - 8 }
+}
+
+pub struct Sig { pub name: str, pub sig: i32 }
+
+pub fn sig_choice(at: u64) -> Sig {
+    if at == 0 { Sig { name: "TERM", sig: std.os.SIGTERM } }
+    else if at == 1 { Sig { name: "KILL", sig: std.sys.SIGKILL } }
+    else if at == 2 { Sig { name: "INT", sig: std.os.SIGINT } }
+    else if at == 3 { Sig { name: "HUP", sig: std.os.SIGHUP } }
+    else if at == 4 { Sig { name: "STOP", sig: std.os.SIGSTOP } }
+    else { Sig { name: "CONT", sig: std.os.SIGCONT } }
+}
+
+pub const SIG_COUNT: u64 = 6

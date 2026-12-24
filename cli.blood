@@ -1,0 +1,62 @@
+/// Command line. Flags match btop where this program implements them.
+namespace btop
+
+@derive(Eq, Show)
+pub struct RunOpts {
+    pub config: str
+    pub filter: str
+    pub low_color: bool
+    pub preset: Option<u64>
+    pub tty: bool
+    pub no_tty: bool
+    pub update_ms: Option<u64>
+    pub debug: bool
+}
+
+@derive(Eq, Show)
+pub enum Cli {
+    Help
+    Version
+    DefaultConfig
+    Run { opts: RunOpts }
+    Bad { message: str }
+}
+
+pub fn usage() -> str {
+    "Usage: btop [OPTIONS]\n\nOptions:\n  -c, --config <file>     Path to a config file\n  -d, --debug             Log sample timing in the status line\n  -f, --filter <text>     Initial process filter\n  -l, --low-color         16-color palette\n  -p, --preset <id>       Start with a preset (0-9)\n  -t, --tty               Force tty graphs and the TTY theme\n      --no-tty            Do not force tty mode\n  -u, --update <ms>       Initial update interval\n      --default-config    Print the default config and exit\n  -h, --help              Show this help and exit\n  -V, --version           Show the version and exit\n"
+}
+
+pub fn parse_args(args: Vec<str>) -> Cli {
+    let opts = RunOpts { config: "", filter: "", low_color: false, preset: .None, tty: false, no_tty: false, update_ms: .None, debug: false }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { return .Help }
+        if a == "-V" || a == "--version" { return .Version }
+        if a == "--default-config" { return .DefaultConfig }
+        if a == "-d" || a == "--debug" { opts.debug = true }
+        else if a == "-l" || a == "--low-color" { opts.low_color = true }
+        else if a == "-t" || a == "--tty" { opts.tty = true }
+        else if a == "--no-tty" { opts.no_tty = true }
+        else if a == "-c" || a == "--config" || a == "-f" || a == "--filter" || a == "-p" || a == "--preset" || a == "-u" || a == "--update" {
+            if i + 1 >= args.len() { return .Bad { message: "$a needs a value\n" } }
+            let value = args[i + 1].clone()
+            i += 1
+            if a == "-c" || a == "--config" { opts.config = value }
+            else if a == "-f" || a == "--filter" { opts.filter = value }
+            else if a == "-u" || a == "--update" {
+                let ms = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .Bad { message: "bad update interval\n" } }
+                opts.update_ms = .Some(ms)
+            } else {
+                let id = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .Bad { message: "bad preset\n" } }
+                opts.preset = .Some(id)
+            }
+        } else if a.starts_with("-") {
+            return .Bad { message: "unknown option $a\n" }
+        }
+        i += 1
+    }
+    .Run { opts }
+}
+
+pub fn version_text() -> str { "btop $VERSION\n" }
